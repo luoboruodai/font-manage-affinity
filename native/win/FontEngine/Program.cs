@@ -20,6 +20,7 @@ internal static class Program
     [STAThread]
     private static int Main()
     {
+        Console.InputEncoding = new UTF8Encoding(false);
         Console.OutputEncoding = new UTF8Encoding(false);
         try { Config = CoverageConfig.Load(); }
         catch (Exception e) { Console.Error.WriteLine("font-engine: coverage.json load failed: " + e.Message); return 2; }
@@ -30,23 +31,26 @@ internal static class Program
         {
             if (string.IsNullOrWhiteSpace(line)) continue;
             Dictionary<string, object> reply;
+            JsonElement? sequence = null;
             try
             {
                 using var doc = JsonDocument.Parse(line);
                 var req = doc.RootElement;
+                if (req.TryGetProperty("seq", out var seq)) sequence = seq.Clone();
                 var op = req.TryGetProperty("op", out var o) ? o.GetString() : "";
                 reply = op switch
                 {
                     "fonts" => CatalogReply(),
                     "preview" => PreviewSafe(req),
+                    "recognizeOutline" => OutlineRecognizer.Reply(req, ById),
                     _ => new Dictionary<string, object> { ["error"] = "unknown op" }
                 };
-                if (req.TryGetProperty("seq", out var seq)) reply["seq"] = seq.ValueKind == JsonValueKind.Number ? seq.GetInt64() : seq.GetString();
             }
             catch (Exception e)
             {
                 reply = new Dictionary<string, object> { ["error"] = e.Message };
             }
+            if (sequence.HasValue) reply["seq"] = sequence.Value;
             Console.Out.WriteLine(JsonSerializer.Serialize(reply));
             Console.Out.Flush();
         }
@@ -154,6 +158,7 @@ internal sealed class Face
     public int DuplicateCount = 1;
     public string Origin;
     public GlyphTypeface Glyph;
+    public Typeface Typeface;
     public double LineSpacing;
     public double Baseline;
     public Dictionary<int, int> CharToGlyph;
@@ -191,6 +196,7 @@ internal static class FontCatalog
                     Style = style,
                     Origin = origin,
                     Glyph = glyph,
+                    Typeface = typeface,
                     LineSpacing = familyLineSpacing,
                     Baseline = familyBaseline,
                     CharToGlyph = glyph.CharacterToGlyphMap.ToDictionary(kv => kv.Key, kv => (int)kv.Value),
