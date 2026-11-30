@@ -220,6 +220,7 @@ internal static class NameTable
     private sealed class FontNames
     {
         public string PostScript;
+        public int PostScriptPriority = -1;
         public HashSet<string> Family = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> Style = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
@@ -275,7 +276,7 @@ internal static class NameTable
         {
             int platform = ReadU16(reader);
             ReadU16(reader);
-            ReadU16(reader);
+            int language = ReadU16(reader);
             int nameId = ReadU16(reader), length = ReadU16(reader), offset = ReadU16(reader);
             if (nameId != 1 && nameId != 2 && nameId != 6 && nameId != 16 && nameId != 17) continue;
             long record = stream.Position;
@@ -286,7 +287,15 @@ internal static class NameTable
                 .GetString(bytes).Trim('\0', ' ');
             if (nameId == 1 || nameId == 16) names.Family.Add(value);
             else if (nameId == 2 || nameId == 17) names.Style.Add(value);
-            else if (platform == 3 || names.PostScript == null) names.PostScript = value;
+            else
+            {
+                int priority = platform == 3 && language == 0x0409 ? 3 : platform == 0 ? 2 : platform == 3 ? 1 : 0;
+                if (priority > names.PostScriptPriority)
+                {
+                    names.PostScript = value;
+                    names.PostScriptPriority = priority;
+                }
+            }
         }
         return names.PostScript == null ? null : names;
     }

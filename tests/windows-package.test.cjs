@@ -92,7 +92,16 @@ test('installed Windows launcher opens the real panel and saves before native an
     const bootstrap = await (await fetch(url + 'api/bootstrap')).json();
     assert.ok(bootstrap.fonts.length > 50);
     assert.ok(bootstrap.fonts.some(font => font.id === 'ArialMT'));
-    assert.ok(bootstrap.fonts.some(font => font.id === 'MicrosoftYaHei'), 'TTC PostScript name must be precise');
+    const yahei = bootstrap.fonts.filter(font => /YaHei/i.test(font.family));
+    console.log('Windows YaHei faces', yahei.map(({ id, family, style }) => ({ id, family, style })));
+    assert.ok(yahei.some(font => font.id === 'MicrosoftYaHei'),
+      'TTC PostScript name must prefer canonical English name records: ' + JSON.stringify(yahei.map(font => font.id)));
+    const cjk = await (await fetch(url + 'api/preview?' + new URLSearchParams({
+      id: 'MicrosoftYaHei', text: '简体中文之美', size: 28, width: 360
+    }))).json();
+    assert.equal(cjk.loadError, null, JSON.stringify(cjk));
+    assert.ok(cjk.png, 'Installed engine must render the actual YaHei face');
+    assert.deepEqual(cjk.missing, []);
     await until(async () => {
       try { return (await fetch(`http://127.0.0.1:${port}/json/version`)).ok; } catch { return false; }
     }, 'Native WebView2 did not initialize');
