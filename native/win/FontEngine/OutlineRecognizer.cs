@@ -131,6 +131,8 @@ internal static class OutlineRecognizer
         if (parts.Count > 128) return Failure("unsupported-layout", "一次仅识别一行、最多 128 个字形。");
         var targets = parts.Select(path => Signature.Create(path)).ToArray();
         if (targets.Any(target => target == null)) return Failure("invalid-outline", "文字轮廓包含空字形。");
+        var fineInput = Signature.Create(combined, 384);
+        var fineTargets = parts.Select(path => Signature.Create(path, 384)).ToArray();
         var candidates = new List<Candidate>();
         var proposed = new HashSet<string>(StringComparer.Ordinal);
         var budget = new SearchBudget();
@@ -138,6 +140,7 @@ internal static class OutlineRecognizer
         {
             proposed.Add(hint);
             foreach (var face in faces) AddTextCandidates(hint, face, input, targets, candidates);
+            candidates = Refine(candidates, fineInput, fineTargets);
         }
         else
         {
@@ -146,17 +149,18 @@ internal static class OutlineRecognizer
                 if (!budget.Available) break;
                 InferText(face, targets, input, candidates, proposed, false, budget);
             }
+            candidates = Refine(candidates, fineInput, fineTargets);
             if (!candidates.Any(candidate => candidate.Distance <= VerifiedDistance && candidate.LayoutVerified))
+            {
+                var extended = new List<Candidate>();
                 foreach (var face in faces)
                 {
                     if (!budget.Available) break;
-                    InferText(face, targets, input, candidates, proposed, true, budget);
+                    InferText(face, targets, input, extended, proposed, true, budget);
                 }
+                candidates.AddRange(Refine(extended, fineInput, fineTargets));
+            }
         }
-        candidates = candidates.OrderBy(candidate => !candidate.LayoutVerified || candidate.Distance > VerifiedDistance)
-            .ThenBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Face.Id, StringComparer.Ordinal)
-            .ThenBy(candidate => candidate.Text, StringComparer.Ordinal)
-            .Take(160).ToList();
         if (candidates.Count == 0)
         {
             var failure = budget.Complete ? Failure("outline-mismatch", "轮廓未能与本机字体及默认字距匹配，可输入原文继续核对。")
@@ -165,9 +169,6 @@ internal static class OutlineRecognizer
             failure["proposedTexts"] = proposed.Take(8).ToArray();
             return failure;
         }
-        var fineInput = Signature.Create(combined, 384);
-        var fineTargets = parts.Select(path => Signature.Create(path, 384)).ToArray();
-        foreach (var candidate in candidates) Verify(candidate, fineInput, fineTargets, 384);
         candidates = candidates.OrderBy(candidate => !candidate.LayoutVerified || candidate.Distance > VerifiedDistance)
             .ThenBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Face.Id, StringComparer.Ordinal)
             .ThenBy(candidate => candidate.Text, StringComparer.Ordinal)
@@ -189,6 +190,15 @@ internal static class OutlineRecognizer
         result["proposedTexts"] = new[] { best.Text }.Concat(proposed).Distinct().Take(8).ToArray();
         result["bounds"] = new Dictionary<string, object> { ["x"] = input.Bounds.X, ["y"] = input.Bounds.Y, ["width"] = input.Bounds.Width, ["height"] = input.Bounds.Height };
         return result;
+    }
+
+    private static List<Candidate> Refine(List<Candidate> candidates, Signature input, Signature[] targets)
+    {
+        var retained = candidates.OrderBy(candidate => !candidate.LayoutVerified || candidate.Distance > VerifiedDistance)
+            .ThenBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Face.Id, StringComparer.Ordinal)
+            .ThenBy(candidate => candidate.Text, StringComparer.Ordinal).Take(160).ToList();
+        foreach (var candidate in retained) Verify(candidate, input, targets, 384);
+        return retained;
     }
 
     private static Dictionary<string, object> Failure(string reason, string message) => new Dictionary<string, object>

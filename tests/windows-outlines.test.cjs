@@ -41,7 +41,9 @@ test('Windows rebuilds three unlabelled lines and a Chinese line using real loca
     { ...requests.at(-1), hint: samples.at(-1).text },
     { ...requests[0], hint: 'Metro 59' },
     { ...requests[0], hint: samples[0].text, shapes: altered },
-    { ...requests[0], fonts: ['FontManage-MissingFace'] }]);
+    { ...requests[0], fonts: ['FontManage-MissingFace'] },
+    { shapes: [{ curves: [{ start: [0, 0], closed: false, segments: [[20, 10], [25, 0]] }] }], fonts: fontIDs },
+    { ...requests.at(-1), hint: samples.at(-1).text, fonts: ['MicrosoftYaHei', 'MicrosoftYaHeiUI'] }]);
   for (const [i, result] of replies.entries()) {
     console.log(`Windows outline case ${i}: ${result.reason} ${result.text || ''} ${result.font || ''}`);
   }
@@ -62,6 +64,10 @@ test('Windows rebuilds three unlabelled lines and a Chinese line using real loca
   assert.equal(withHint.text, samples.at(-1).text);
   assert.equal(withHint.font, fontIDs.at(-1));
   for (const result of replies.slice(samples.length + 1)) assert.equal(result.recognized, false, JSON.stringify(result));
+  const ambiguous = replies.at(-1);
+  assert.equal(ambiguous.reason, 'ambiguous-font', JSON.stringify(ambiguous));
+  const matchedFaces = ambiguous.candidates.filter(face => face.layoutVerified && face.outlineVerified).map(face => face.font);
+  assert.deepEqual(new Set(matchedFaces), new Set(['MicrosoftYaHei', 'MicrosoftYaHeiUI']));
 });
 
 test('Windows Reverse accepts unnamed Affinity curves and passes the reconstructed layer to the host', {
