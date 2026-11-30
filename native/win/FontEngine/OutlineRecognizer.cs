@@ -287,7 +287,9 @@ internal static class OutlineRecognizer
         int anchor = Array.IndexOf(targets, targets.OrderByDescending(target => target.Bounds.Height).First());
         var entries = face.CharToGlyph.Where(pair => pair.Value != 0 && pair.Key >= 33 && Rune.IsValid(pair.Key)
             && !Rune.IsWhiteSpace(new Rune(pair.Key)) && !Rune.IsControl(new Rune(pair.Key))
-            && (extended || BasicCharacter(pair.Key))).ToArray();
+            && (extended || BasicCharacter(pair.Key)))
+            .GroupBy(pair => (pair.Value, Text: char.ConvertFromUtf32(pair.Key).Normalize(NormalizationForm.FormKC)))
+            .Select(group => group.First()).ToArray();
         var glyphs = new Dictionary<int, Glyph>();
         var advances = face.Glyph.AdvanceWidths;
         var heights = face.Glyph.AdvanceHeights;
@@ -298,12 +300,12 @@ internal static class OutlineRecognizer
         Glyph Load(KeyValuePair<int, int> entry)
         {
             if (glyphs.TryGetValue(entry.Value, out var existing))
-                return new Glyph { Text = char.ConvertFromUtf32(entry.Key), Index = existing.Index, Path = existing.Path, Signature = existing.Signature };
+                return new Glyph { Text = char.ConvertFromUtf32(entry.Key).Normalize(NormalizationForm.FormKC), Index = existing.Index, Path = existing.Path, Signature = existing.Signature };
             try
             {
                 var path = face.Glyph.GetGlyphOutline((ushort)entry.Value, 100, 100);
                 if (path.Bounds.IsEmpty || path.Bounds.Width < 0.00001 || path.Bounds.Height < 0.00001) return null;
-                var glyph = new Glyph { Text = char.ConvertFromUtf32(entry.Key), Index = (ushort)entry.Value, Path = path };
+                var glyph = new Glyph { Text = char.ConvertFromUtf32(entry.Key).Normalize(NormalizationForm.FormKC), Index = (ushort)entry.Value, Path = path };
                 return glyph;
             }
             catch { return null; }

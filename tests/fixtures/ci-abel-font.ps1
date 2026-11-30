@@ -7,7 +7,10 @@ $source = 'https://raw.githubusercontent.com/google/fonts/3b99d83d2625944fc0b8bd
 $hash = '8809dcad25318225052f88333e208c5aad4adcb7b2c934c135735ec19aa410b4'
 $temp = Join-Path $env:RUNNER_TEMP 'FontManageTest-Abel.ttf'
 Invoke-WebRequest -Uri $source -OutFile $temp -UseBasicParsing
-if ((Get-FileHash $temp -Algorithm SHA256).Hash -ne $hash) { throw 'Unexpected Abel test font' }
+$sha = [Security.Cryptography.SHA256]::Create()
+try { $actual = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($temp))).Replace('-', '') }
+finally { $sha.Dispose() }
+if ($actual -ne $hash) { throw 'Unexpected Abel test font' }
 Copy-Item -LiteralPath $temp -Destination $font
 New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts' -Name 'Abel (TrueType)' -Value 'FontManageTest-Abel.ttf' -Force | Out-Null
 Add-Type -TypeDefinition @'

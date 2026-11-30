@@ -38,9 +38,13 @@ test('Windows rebuilds three unlabelled lines and a Chinese line using real loca
     for (const segment of curve.segments) segment[0] += 10;
   }
   const replies = recognize([...requests,
+    { ...requests.at(-1), hint: samples.at(-1).text },
     { ...requests[0], hint: 'Metro 59' },
     { ...requests[0], hint: samples[0].text, shapes: altered },
     { ...requests[0], fonts: ['FontManage-MissingFace'] }]);
+  for (const [i, result] of replies.entries()) {
+    console.log(`Windows outline case ${i}: ${result.reason} ${result.text || ''} ${result.font || ''}`);
+  }
   for (const [index, { text, size, origin }] of samples.entries()) {
     const result = replies[index];
     assert.equal(result.recognized, true, JSON.stringify(result));
@@ -53,7 +57,11 @@ test('Windows rebuilds three unlabelled lines and a Chinese line using real loca
     near(result.origin.y, origin.y, 0.1);
     console.log(`Verified Windows match: ${result.text} | ${result.font} | ${result.size.toFixed(3)} pt`);
   }
-  for (const result of replies.slice(samples.length)) assert.equal(result.recognized, false, JSON.stringify(result));
+  const withHint = replies[samples.length];
+  assert.equal(withHint.recognized, true, JSON.stringify(withHint));
+  assert.equal(withHint.text, samples.at(-1).text);
+  assert.equal(withHint.font, fontIDs.at(-1));
+  for (const result of replies.slice(samples.length + 1)) assert.equal(result.recognized, false, JSON.stringify(result));
 });
 
 test('Windows Reverse accepts unnamed Affinity curves and passes the reconstructed layer to the host', {

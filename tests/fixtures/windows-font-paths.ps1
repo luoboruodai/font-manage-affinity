@@ -12,6 +12,8 @@ function New-Outline($family, $weight, $text, [double]$size) {
         $id = $glyphs.CharacterToGlyphMap[[int]$ch]
         $path = $glyphs.GetGlyphOutline($id, $size, $size)
         $flat = $path.GetFlattenedPathGeometry($size / 4000, [Windows.Media.ToleranceType]::Absolute)
+        $transform = $flat.Transform
+        if ($null -eq $transform) { $transform = [Windows.Media.Transform]::Identity }
         $curves = foreach ($figure in $flat.Figures) {
             $segments = [Collections.Generic.List[object]]::new()
             foreach ($segment in $figure.Segments) {
@@ -19,12 +21,12 @@ function New-Outline($family, $weight, $text, [double]$size) {
                 elseif ($segment -is [Windows.Media.LineSegment]) { $points = @($segment.Point) }
                 else { throw "Unexpected flattened segment $segment" }
                 foreach ($p in $points) {
-                    $point = $flat.Transform.Transform($p)
+                    $point = $transform.Transform($p)
                     $segments.Add(@(($point.X + $x), ($point.Y + $baseline)))
                 }
             }
             if ($segments.Count) {
-                $start = $flat.Transform.Transform($figure.StartPoint)
+                $start = $transform.Transform($figure.StartPoint)
                 @{ start = @(($start.X + $x), ($start.Y + $baseline)); segments = $segments; closed = $figure.IsClosed }
             }
         }
