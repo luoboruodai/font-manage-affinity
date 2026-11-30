@@ -1,5 +1,5 @@
 #!/bin/bash
-# Font Manage 安装器（macOS）— 双击运行：安装到 /Applications、去隔离属性、创建桌面快捷方式并启动。
+# Font Manage 安装器（macOS）— 双击运行：安装到 /Applications、创建桌面快捷方式并启动。
 set -u
 cd "$(dirname "$0")"
 APP="Font Manage.app"
@@ -19,7 +19,6 @@ fi
 if [ ! -d "/Applications/Affinity.app" ]; then
   say "提示：未在 /Applications 检测到 Affinity。仍可继续安装，但使用前请安装 Affinity 3 并启用其本机 MCP 脚本接口。"
 fi
-xattr -dr com.apple.quarantine "$SRC" 2>/dev/null || true
 DEST="/Applications/$APP"
 if [ -d "$DEST" ]; then
   STAMP=$(date +%Y%m%d-%H%M%S)
@@ -27,7 +26,6 @@ if [ -d "$DEST" ]; then
   say "旧版本已移入废纸篓。"
 fi
 cp -R "$SRC" "$DEST" || { say "复制到 /Applications 失败（可能需要管理员权限）。"; read -r -p "按回车退出…" _; exit 1; }
-xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 ln -sfn "$DEST" "$HOME/Desktop/$APP"
 say ""
 say "安装完成："

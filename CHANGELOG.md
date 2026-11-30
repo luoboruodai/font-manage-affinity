@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2 (2026-11-30)
+
+- Preserve an editable original when outlining text and restore it from the current Affinity selection. 在 Affinity 选区内转曲及取回可编辑原稿。
+- On macOS, match existing single-line outlines against installed faces and review ambiguous spellings or fonts. macOS 可用本机字款匹配既有单行文字轮廓，并核对同形字款或拼写。
+- Restore the compact two-row toolbar and family cards. Keep all four actions visible in narrow windows. 恢复双行工具栏与独立家族卡片，窄窗口可见四个操作按钮。
+- Ship both desktop builds in one release, with platform-specific installation and verification notes. 同一版本提供两个系统的安装包、双语安装指南和校验值。
+
 ## 1.1.1 (2026-11-26)
 
 - Fixed the Windows preview zip layout: the bundle now keeps `dist/win/` intact and CI verifies the packaged engine, shell and root installer after archiving. 修复 Windows 预览包目录层级，并在 CI 中回读校验。
