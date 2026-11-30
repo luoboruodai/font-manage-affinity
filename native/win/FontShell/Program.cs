@@ -86,14 +86,17 @@ internal static class Program
         {
             try
             {
+                Console.Error.WriteLine("WebView2 Runtime " + CoreWebView2Environment.GetAvailableBrowserVersionString());
                 var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(DataDir, "webview2"));
                 await webView.EnsureCoreWebView2Async(env);
+                Console.Error.WriteLine("WebView2 initialized " + env.BrowserVersionString);
                 await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                     "window.webkit = { messageHandlers: { close: { postMessage: function(){ window.chrome.webview.postMessage('close-ready'); } } } };");
                 webView.CoreWebView2.Navigate(url.ToString());
             }
             catch (Exception error)
             {
+                Console.Error.WriteLine(error.ToString());
                 MessageBox.Show("Font Manage requires Microsoft Edge WebView2 Runtime.\n" +
                     "请安装 Microsoft Edge WebView2 Runtime，然后重新打开 Font Manage。\n\n" +
                     error.Message, "Font Manage", MessageBoxButtons.OK, MessageBoxIcon.Error);

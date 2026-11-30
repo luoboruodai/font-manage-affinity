@@ -19,7 +19,7 @@ async function until(read, message, timeout = 30000) {
     if (value) return value;
     await new Promise(resolve => setTimeout(resolve, 150));
   }
-  throw Error(message);
+  throw Error(typeof message === 'function' ? message() : message);
 }
 
 async function unusedPort() {
@@ -33,9 +33,14 @@ async function unusedPort() {
 
 test('installed Windows launcher opens the real panel and saves before native and panel close', {
   skip: !enabled && 'Requires Windows CI with published native binaries and WebView2',
-  timeout: 120000
+  timeout: 240000
 }, async t => {
   const { chromium } = require('playwright');
+  console.log(execFileSync('powershell.exe', ['-NoProfile', '-File', path.join(__dirname, 'ensure-webview2.ps1')], {
+    env: process.env, encoding: 'utf8', timeout: 120000
+  }).trim());
+  console.log('Published WebView2 loaders', fs.readdirSync(path.join(root, 'dist', 'win'), { recursive: true })
+    .filter(name => /WebView2Loader\.dll$/i.test(name)));
   for (const name of ['font-engine.exe', 'font-workspace.exe']) {
     assert.ok(fs.existsSync(path.join(root, 'dist', 'win', name)), `Missing ${name}`);
   }
@@ -78,7 +83,7 @@ test('installed Windows launcher opens the real panel and saves before native an
     launcher = spawn('cmd.exe', ['/d', '/c', '"Font Manage.cmd"'], {
       cwd: installed,
       windowsVerbatimArguments: true,
-      env: { ...env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` },
+      env: { ...env, LOCALAPPDATA: process.env.LOCALAPPDATA, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}` },
       stdio: ['ignore', 'pipe', 'pipe']
     });
     let output = '';
@@ -104,7 +109,12 @@ test('installed Windows launcher opens the real panel and saves before native an
     assert.deepEqual(cjk.missing, []);
     await until(async () => {
       try { return (await fetch(`http://127.0.0.1:${port}/json/version`)).ok; } catch { return false; }
-    }, 'Native WebView2 did not initialize');
+    }, () => {
+      const processes = execFileSync('powershell.exe', ['-NoProfile', '-Command',
+        "Get-Process -Name font-workspace,msedgewebview2 -ErrorAction SilentlyContinue | Select-Object Id,ProcessName,MainWindowTitle,Path | ConvertTo-Json -Compress"],
+      { encoding: 'utf8', timeout: 10000 });
+      return 'Native WebView2 did not initialize\n' + output + '\n' + processes;
+    });
     browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
     const page = await until(() => browser.contexts().flatMap(context => context.pages()).find(page => page.url() === url),
       'Native WebView2 did not load the installed UI');
