@@ -17,7 +17,7 @@ Preview a line of your own copy in installed typefaces, apply a face to the sele
 1. Open **Affinity 3** and enable its local MCP scripting interface. Launch Font Manage and select an editable text layer on the canvas.
 2. Enter your own preview text. Search by family, style or PostScript name. Pick a style from its family card and click **应用字体** (Apply Font).
 3. Click **转曲** (Convert to Curves). Font Manage keeps the editable text inside the result. Select those curves and click **逆向** (Reverse) to bring the text back.
-4. On macOS, **逆向** can also match existing single-line outlines against locally installed faces. If multiple spellings or faces fit the same shapes, review the candidates before applying. Modified outlines, missing fonts or complex layouts can prevent a verified match.
+4. On macOS and Windows, select an existing line of outlined text and choose **逆向**. Font Manage checks the shapes, spacing and size against locally installed faces. If multiple spellings or faces fit the same shapes, review the candidates before applying. Modified outlines, missing fonts or complex layouts can prevent a verified match.
 
 Keep frequently used faces in **收藏** (Favorites) or create a **分组** (Group). Script filters help find fonts that cover the writing system you need. Open a card’s details to inspect missing characters.
 
@@ -29,8 +29,8 @@ Keep frequently used faces in **收藏** (Favorites) or create a **分组** (Gro
 | Requirements | Node.js LTS on the application’s PATH | Node.js LTS on PATH and Microsoft Edge WebView2 Runtime |
 | Install | Extract the macOS ZIP and run `install-macos.command`, or copy `Font Manage.app` into Applications | Extract the Windows ZIP and run `install-windows.bat`; launch from the desktop shortcut |
 | Font rendering | CoreText | Windows font engine (WPF) |
-| Reverse | Recorded text and matching of existing outlines | Text converted with Font Manage and its saved original |
-| Verification | Live Affinity 3.3.1 text round-trip on Apple silicon; Intel slice included | Windows CI covers installation, native font rendering and desktop startup. A live Windows Affinity editing session is still unverified. |
+| Reverse | Recorded text and matching of existing outlines | Recorded text and matching of existing outlines |
+| Verification | Live Affinity 3.3.1 text round-trip on Apple silicon; Intel slice included | Windows CI checks real outline matches, installation, native font rendering and desktop startup. A live Windows Affinity editing session is still unverified. |
 
 Close Font Manage before updating. Favorites and groups live in `~/Library/Application Support/Font Manage` on macOS and `%APPDATA%\Font Manage` on Windows. Export them from Settings for a portable backup. The macOS build is ad-hoc signed and unnotarized. The Windows package is unsigned. Use the platform ZIP under **Assets** on the release page.
 

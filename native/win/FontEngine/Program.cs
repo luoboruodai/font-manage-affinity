@@ -39,6 +39,7 @@ internal static class Program
                 {
                     "fonts" => CatalogReply(),
                     "preview" => PreviewSafe(req),
+                    "recognizeOutline" => OutlineRecognizer.Reply(req, ById),
                     _ => new Dictionary<string, object> { ["error"] = "unknown op" }
                 };
                 if (req.TryGetProperty("seq", out var seq)) reply["seq"] = seq.ValueKind == JsonValueKind.Number ? seq.GetInt64() : seq.GetString();
@@ -154,6 +155,7 @@ internal sealed class Face
     public int DuplicateCount = 1;
     public string Origin;
     public GlyphTypeface Glyph;
+    public Typeface Typeface;
     public double LineSpacing;
     public double Baseline;
     public Dictionary<int, int> CharToGlyph;
@@ -191,6 +193,7 @@ internal static class FontCatalog
                     Style = style,
                     Origin = origin,
                     Glyph = glyph,
+                    Typeface = typeface,
                     LineSpacing = familyLineSpacing,
                     Baseline = familyBaseline,
                     CharToGlyph = glyph.CharacterToGlyphMap.ToDictionary(kv => kv.Key, kv => (int)kv.Value),

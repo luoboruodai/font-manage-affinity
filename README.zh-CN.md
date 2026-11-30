@@ -17,7 +17,7 @@
 1. 打开 **Affinity 3**，启用本机 MCP 脚本接口。启动 Font Manage，在画布中选中一个可编辑文字层。
 2. 在预览栏输入自己的文案，按家族、字款或 PostScript 名称搜索。展开字体卡片的字款菜单，选好后点 **应用字体**。
 3. 点 **转曲**，插件会把可编辑原稿保存在结果里。需要改字时，选中这些曲线，点 **逆向** 即可取回文字层。
-4. 在 macOS 上还可以选中已有的单行文字轮廓，点 **逆向** 匹配本机字款。如果多个拼写或字款产生相同轮廓，面板会列出候选供核对。经过改形的轮廓、缺失的字体和复杂排版可能无法确认原稿。
+4. 在 Windows 和 macOS 上，都可以选中已有的单行文字轮廓，点 **逆向**。插件会用本机字款核对字形、间距和字号。如果多个拼写或字款产生相同轮廓，面板会列出候选供核对。经过改形的轮廓、缺失的字体和复杂排版可能无法确认原稿。
 
 常用字体可以加入 **收藏** 或 **分组**。文字类型筛选按实际字符覆盖工作，点开字款详情可以查看缺字。
 
@@ -29,8 +29,8 @@
 | 依赖 | 安装 Node.js LTS，并确保桌面应用能找到 `node` | 安装 Node.js LTS 并加入 PATH，另需 Microsoft Edge WebView2 Runtime |
 | 安装 | 解压 macOS 压缩包，双击 `install-macos.command`，也可以把 `Font Manage.app` 拖入「应用程序」 | 完整解压 Windows 压缩包，双击 `install-windows.bat`，通过桌面快捷方式启动 |
 | 字体预览 | CoreText 原生渲染 | Windows 字体引擎（WPF） |
-| 逆向范围 | 取回插件保存的原稿，也可匹配已有文字轮廓 | 取回使用 Font Manage 转曲时保存的文字原稿 |
-| 验证范围 | Apple 芯片 Mac 上通过 Affinity 3.3.1 文字往返实测，安装包也包含 Intel 架构 | Windows CI 验证安装、原生字体渲染和桌面启动。Windows 版 Affinity 内的实际文字编辑仍待实机确认。 |
+| 逆向范围 | 取回插件保存的原稿，也可匹配已有文字轮廓 | 取回插件保存的原稿，也可匹配已有文字轮廓 |
+| 验证范围 | Apple 芯片 Mac 上通过 Affinity 3.3.1 文字往返实测，安装包也包含 Intel 架构 | Windows CI 验证轮廓匹配、安装、原生字体渲染和桌面启动。Windows 版 Affinity 内的实际文字编辑仍待实机确认。 |
 
 升级前请关闭 Font Manage。收藏与分组保存在 macOS 的 `~/Library/Application Support/Font Manage` 或 Windows 的 `%APPDATA%\Font Manage`。需要备份时，可在设置中导出。macOS 包采用临时签名，未经公证。Windows 包未签名。安装请使用发布页 **Assets** 下对应系统的 ZIP。
 

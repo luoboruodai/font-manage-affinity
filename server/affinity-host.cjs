@@ -18,10 +18,9 @@ const labels = {
 function selectionState(value) {
   const { document, documentId, count, font, editable, signature, canOutline, canRestore, restoreCount,
     restoreMode, selectionReason, selectionName, selectedCount } = value;
-  const platformUnavailable = restoreMode === 'match' && process.platform !== 'darwin';
   return { document, documentId, count, font, editable, signature, canOutline,
-    canRestore: !!canRestore && !platformUnavailable, restoreCount, restoreMode, selectedCount, selectionName,
-    selectionReason: platformUnavailable ? '曲线字体匹配目前支持 macOS' : selectionReason };
+    canRestore: !!canRestore, restoreCount, restoreMode, selectedCount, selectionName,
+    selectionReason };
 }
 
 class AffinityHost {
