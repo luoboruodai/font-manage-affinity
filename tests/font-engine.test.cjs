@@ -38,11 +38,16 @@ before(() => {
   const requests = {
     catalog: { op: 'fonts' },
     paragraphs: preview('HEAD\nSecond\n\nTAIL'),
+    refreshedCatalog: { op: 'fonts', refresh: true },
+    cachedCatalog: { op: 'fonts' },
+    refreshedParagraphs: preview('HEAD\nSecond\n\nTAIL'),
     longWord: preview('W'.repeat(70), { width: 160 }),
     chinese: preview('中文字体春夏秋冬'.repeat(7), { id: 'PingFangSC-Regular', width: 150 }),
     korean: preview('가나다라마바사 한글 서울'.repeat(5), { id: 'AppleSDGothicNeo-Regular', width: 150 }),
     fit: preview('MMMMMMMMM', { width: 175, mode: 'fit' }),
     fitAndWrap: preview('W'.repeat(65), { width: 160, mode: 'fit' }),
+    arabicSpecimen: preview('The quick brown fox jumps over the lazy dog.', { id: 'DiwanKufi', autoSample: true }),
+    explicitLatin: preview('The quick brown fox jumps over the lazy dog.', { id: 'DiwanKufi' }),
     allFallback: preview('中😀𠮷\n한글'),
     mixedLines: preview('HEAD\n中😀𠮷\nTAIL'),
     longInput: preview('a'.repeat(497) + '\n𠮷😀한'),
@@ -109,6 +114,32 @@ function inkBands(result) {
   }
   return bands;
 }
+
+test('automatic specimens use a supported script in the exact face and preserve explicit samples', { skip: !supportedHost }, t => {
+  if (!results.catalog.fonts.some(face => face.id === 'DiwanKufi')) return t.skip('DiwanKufi is unavailable');
+  const { arabicSpecimen, explicitLatin } = results;
+  assert.equal(arabicSpecimen.autoSample, true);
+  assert.equal(arabicSpecimen.sampleLanguage, 'ar');
+  assert.equal(arabicSpecimen.actualPostscript, 'DiwanKufi');
+  assert.deepEqual(arabicSpecimen.missing, []);
+  assert.deepEqual(arabicSpecimen.fallback, []);
+  assert.ok(inkBands(arabicSpecimen).length);
+  assert.ok(explicitLatin.missing.includes('T'));
+  assert.equal(explicitLatin.autoSample, undefined);
+});
+
+test('CoreText refresh preserves the catalog protocol and keeps previews valid in the same process', { skip: !supportedHost }, () => {
+  const { catalog, refreshedCatalog, cachedCatalog, paragraphs, refreshedParagraphs } = results;
+  assert.ok(catalog.fonts.length > 0);
+  assert.deepEqual(refreshedCatalog.fonts, catalog.fonts);
+  assert.deepEqual(cachedCatalog.fonts, refreshedCatalog.fonts);
+  assert.equal(new Set(refreshedCatalog.fonts.map(face => face.id)).size, refreshedCatalog.fonts.length);
+  assert.equal(refreshedParagraphs.loadError, null);
+  assert.equal(refreshedParagraphs.actualPostscript, 'ArialMT');
+  assert.equal(refreshedParagraphs.actualPostscript, paragraphs.actualPostscript);
+  assert.equal(refreshedParagraphs.image, paragraphs.image);
+  assert.deepEqual(refreshedParagraphs.missing, paragraphs.missing);
+});
 
 test('CoreText catalog separates simplified and traditional coverage with core diagnostics', { skip: !supportedHost }, () => {
   const ids = new Map(results.catalog.fonts.map(face => [face.id, face]));

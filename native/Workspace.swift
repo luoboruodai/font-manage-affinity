@@ -1,5 +1,6 @@
 import AppKit
 import WebKit
+import CoreText
 
 private func workspaceURL(_ argument: String) -> URL? {
     guard let url = URL(string: argument), url.scheme == "http", url.host == "127.0.0.1",
@@ -13,6 +14,7 @@ private final class Workspace: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var window: NSWindow?
     private var web: WKWebView?
     private var closing = false
+    private var fontRefresh: DispatchWorkItem?
 
     init(url: URL) {
         self.url = url
@@ -48,7 +50,29 @@ private final class Workspace: NSObject, NSApplicationDelegate, NSWindowDelegate
         } else {
             NSApp.activate(ignoringOtherApps: true)
         }
+        let fontsChanged = Notification.Name(kCTFontManagerRegisteredFontsChangedNotification as String)
+        NotificationCenter.default.addObserver(self, selector: #selector(fontRegistryChanged), name: fontsChanged, object: nil)
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(fontRegistryChanged),
+            name: fontsChanged, object: nil,
+            suspensionBehavior: .deliverImmediately)
         web.load(URLRequest(url: url))
+    }
+
+    @objc private func fontRegistryChanged(_ notification: Notification) {
+        DispatchQueue.main.async { self.scheduleFontRefresh() }
+    }
+
+    private func scheduleFontRefresh() {
+        fontRefresh?.cancel()
+        let refreshURL = url.appendingPathComponent("api/fonts/refresh")
+        let task = DispatchWorkItem {
+            var request = URLRequest(url: refreshURL)
+            request.httpMethod = "POST"
+            URLSession.shared.dataTask(with: request).resume()
+        }
+        fontRefresh = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: task)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }

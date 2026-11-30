@@ -154,7 +154,14 @@ test('searches and filters fonts and keeps preset previews separate from custom 
   expect(await resultCount()).toBe(0);
   await setPreviewType(page, 'all');
   await previewText(page).fill('简体中文之美😀');
-  await expect(ariaRow(page).locator('.diagnostic')).toContainText(/缺字.*已阻止回退/);
+  await expect(ariaRow(page).locator('.diagnostic')).toContainText(/缺字/);
+  await ariaRow(page).getByRole('button', { name: /详情/ }).click();
+  const fontDetails = page.getByRole('dialog', { name: '字款详情' });
+  await expect(fontDetails).toContainText('已阻止回退');
+  await expect(fontDetails).toContainText('AppleColorEmoji');
+  await expect(fontDetails).toContainText('这些字形未显示');
+  await page.getByRole('button', { name: '关闭详情', exact: true }).click();
+  await expect(fontDetails).toBeHidden();
 
   const q = new URLSearchParams({ id: 'ArialMT', text: '中😀𠮷', width: '360', size: '28' });
   const raw = await (await request.get('/api/preview?' + q)).json();
@@ -325,6 +332,66 @@ test('persists a cleared category and an edit made immediately before close', as
   });
 });
 
+test('reveals a newly available font after a catalog revision without changing the host selection', async ({ page }) => {
+  const target = { id: 'SimulatedNew-Medium', family: 'ZZ Newly Available', style: 'Medium', languages: ['latin'] };
+  const initialFonts = Array.from({ length: 40 }, (_, i) => ({
+    id: `SimulatedExisting${i}`, family: `Existing ${String(i).padStart(2, '0')}`, style: 'Regular', languages: ['latin']
+  }));
+  const state = { favorites: [], recent: [], groups: [] };
+  const settings = { language: 'all', kind: 'all', sort: 'name', size: 24, customTexts: {}, previewCollapsed: false };
+  const signature = 'same-document-same-text-selection';
+  let installed = false, catalogRequests = 0, applied;
+  const host = () => ({
+    connected: true, count: 1, editable: true, canOutline: true,
+    signature, font: target.id, selectionName: '未改变的文字选区',
+    affinityIDs: [...initialFonts.map(font => font.id), ...(installed ? [target.id] : [])],
+    catalogRevision: installed ? 1 : 0
+  });
+  await page.route('**/api/bootstrap', route => route.fulfill({ json: {
+    state, settings, fonts: initialFonts, host: host(), affinityIDs: host().affinityIDs,
+    catalogRevision: 0, canRefreshFonts: true
+  } }));
+  await page.route('**/api/host', route => route.fulfill({ json: host() }));
+  await page.route('**/api/fonts', route => {
+    catalogRequests++;
+    return route.fulfill({ json: { catalogRevision: 1, fonts: [...initialFonts, target] } });
+  });
+  await page.route('**/api/preview?*', route => route.fulfill({
+    json: { width: 980, height: 152, png: null, missing: [], fallback: [], loadError: null }
+  }));
+  await page.route('**/api/state', route => route.fulfill({ json: { state, settings } }));
+  await page.route('**/api/apply', route => {
+    applied = route.request().postDataJSON();
+    return route.fulfill({ json: {} });
+  });
+
+  await ready(page);
+  const apply = page.getByRole('button', { name: '应用字体', exact: true });
+  const targetRow = page.locator(`.font-row[data-font="${target.id}"]`);
+  await expect(page.locator('#selection-title')).toHaveText('未改变的文字选区');
+  await expect(page.locator('#selection-detail')).toContainText('字体未载入');
+  await expect(apply).toBeDisabled();
+  await expect(targetRow).toHaveCount(0);
+  expect(await page.evaluate(() => window.__fontManage.selection)).toEqual([target.id]);
+  expect(catalogRequests).toBe(0);
+
+  installed = true;
+  await expect(targetRow).toBeVisible();
+  await expect(targetRow).toHaveAttribute('aria-selected', 'true');
+  await expect(targetRow).toHaveClass(/selected/);
+  await expect(page.locator('#selection-title')).toHaveText('未改变的文字选区');
+  await expect(page.locator('#selection-detail')).toHaveText(target.id);
+  await expect(apply).toBeEnabled();
+  expect(await page.evaluate(() => window.__fontManage.selection)).toEqual([target.id]);
+  expect(await list(page).evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+  expect(catalogRequests).toBe(1);
+
+  await apply.click();
+  await expect(page.getByRole('status')).toContainText('已应用所选字体');
+  expect(applied).toEqual({ font: target.id, signature });
+  await expect(apply).toBeEnabled();
+});
+
 test('persists favorite and unfavorite and keeps the list usable while disconnected', async ({ page }) => {
   await ready(page);
   await enterArial(page);
@@ -341,6 +408,8 @@ test('persists favorite and unfavorite and keeps the list usable while disconnec
   await expect(page.getByRole('button', { name: '应用字体' })).toBeDisabled();
   await expect(page.getByRole('button', { name: '应用字体' })).toHaveAttribute('title', /正在|未连接|失败|未运行/);
   await expect(page.getByRole('button', { name: '应用字体' })).not.toHaveAttribute('title', /脚本库/);
+  await expect(page.getByRole('button', { name: '转曲' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: '逆向', exact: true })).toBeDisabled();
   await page.getByRole('button', { name: '设置', exact: true }).click();
   await expect(page.getByRole('button', { name: /重试连接|启动 Affinity/ })).toBeVisible();
   await page.getByRole('button', { name: '设置', exact: true }).click();
@@ -499,12 +568,15 @@ test('collapses family styles into a dropdown while preserving exact face select
     const family = element.querySelector('.family').getBoundingClientRect();
     const select = element.querySelector('.family-style').getBoundingClientRect();
     const actions = element.querySelector('.row-actions').getBoundingClientRect();
-    return { gap: select.left - family.right, width: select.width, height: select.height, selectRight: select.right, actionsLeft: actions.left };
+    return { gap: select.left - family.right, width: select.width, height: select.height, selectRight: select.right, actionsLeft: actions.left, background: getComputedStyle(element.querySelector('.family-style')).backgroundColor, border: getComputedStyle(element.querySelector('.family-style')).borderColor };
   });
   expect(geometry.gap).toBeGreaterThanOrEqual(4);
   expect(geometry.gap).toBeLessThanOrEqual(8);
-  expect(geometry.width).toBeLessThanOrEqual(94);
+  expect(geometry.width).toBeGreaterThanOrEqual(30);
+  expect(geometry.width).toBeLessThanOrEqual(112);
   expect(geometry.height).toBe(20);
+  expect(geometry.background).toBe('rgba(0, 0, 0, 0)');
+  expect(geometry.border).toBe('rgba(0, 0, 0, 0)');
   expect(geometry.selectRight).toBeLessThanOrEqual(geometry.actionsLeft);
   const navAlignment = await page.evaluate(() => {
     const box = selector => { const r = document.querySelector(selector).getBoundingClientRect(); return { width: r.width, height: r.height, cy: r.y + r.height / 2 }; };
@@ -738,4 +810,316 @@ test('records real preview latency and bounded caches, plus synthetic 20,000-fon
   };
   fs.writeFileSync(path.join(evidence, 'performance.json'), JSON.stringify(results, null, 2) + '\n');
   console.log(JSON.stringify(results));
+});
+
+test('uses a real supported specimen only for an unedited all-language preview', async ({ page, request }) => {
+  const catalog = await (await request.get('/api/bootstrap')).json();
+  const arabic = catalog.fonts.find(font => /DiwanKufi/i.test(font.id));
+  expect(arabic).toBeTruthy();
+  await ready(page);
+  await setPreviewType(page, 'all');
+  await resetPreview(page);
+  const adapted = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/preview' && url.searchParams.get('id') === arabic.id && url.searchParams.get('autoSample') === 'true';
+  });
+  await search(page).fill(arabic.id);
+  const result = await (await adapted).json();
+  expect(result.autoSample).toBe(true);
+  expect(result.sampleLanguage).toBe('ar');
+  expect(result.missing).toEqual([]);
+  expect(result.fallback).toEqual([]);
+  const row = page.locator('.font-row').first();
+  await previewReady(row);
+  const sampleDescription = '适配样本（阿拉伯文）\n原样例：' + await previewText(page).inputValue() + '\n实际文字：' + result.sampleText;
+  await expect(row.locator('img')).toHaveAttribute('alt', sampleDescription);
+  await expect(row.locator('.sample')).toHaveAttribute('title', sampleDescription);
+  await expect(row.locator('img')).toBeVisible();
+  await expect(row.locator('.diagnostic')).toBeHidden();
+  await expect(row.getByRole('button', { name: /详情/ })).toHaveCount(0);
+  const adaptedHeight = await row.evaluate(async element => {
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return element.getBoundingClientRect().height;
+  });
+  const identicalCustomResponse = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/preview' && url.searchParams.get('id') === arabic.id && url.searchParams.get('text') === result.sampleText;
+  });
+  await previewText(page).fill(result.sampleText);
+  await identicalCustomResponse;
+  await expect(row.locator('img')).toHaveAttribute('alt', result.sampleText);
+  await expect.poll(() => row.evaluate(element => ({
+    diagnosticHeight: element.querySelector('.diagnostic').offsetHeight,
+    height: element.getBoundingClientRect().height
+  }))).toEqual({ diagnosticHeight: 0, height: adaptedHeight });
+
+  const custom = 'Custom Latin specimen';
+  const customResponse = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === '/api/preview' && url.searchParams.get('id') === arabic.id && url.searchParams.get('text') === custom;
+  });
+  await previewText(page).fill(custom);
+  const response = await customResponse;
+  expect(new URL(response.url()).searchParams.has('autoSample')).toBe(false);
+  const unchanged = await response.json();
+  expect(unchanged.autoSample).not.toBe(true);
+  expect(unchanged.missing.length).toBeGreaterThan(0);
+  await expect(row.locator('img')).toHaveAttribute('alt', custom);
+  await expect(row).toContainText('此字款不含当前文字');
+  await expect(previewText(page)).toHaveValue(custom);
+  await resetPreview(page);
+});
+
+test('keeps the curve selection footer concise and opens an explicit review before restoring', async ({ page, request }) => {
+  const bootstrap = await (await request.get('/api/bootstrap')).json();
+  const font = bootstrap.fonts.find(face => face.id === 'BauhausStd-Medium') || bootstrap.fonts[0];
+  const host = { connected: true, status: 'connected', count: 0, editable: false,
+    signature: 'simulated-curve-selection', selectionName: 'SIGMA', font: font.id,
+    canOutline: false, canRestore: true, restoreMode: 'match', restoreCount: 5, affinityIDs: [font.id] };
+  await page.route('**/api/bootstrap', route => route.fulfill({ json: { ...bootstrap, host, affinityIDs: [font.id],
+    settings: { ...bootstrap.settings, language: 'all', kind: 'all', customTexts: {}, previewCollapsed: false } } }));
+  await page.route('**/api/host', route => route.fulfill({ json: host }));
+  const submissions = [];
+  let reviewResult = { review: true, text: 'SIGMA', signature: host.signature, reviewId: 'simulated-review',
+    candidates: [], message: '请核对轮廓对应的原文。' };
+  await page.route('**/api/restore-text', route => {
+    const input = route.request().postDataJSON();
+    submissions.push(input);
+    const confirmed = input.choice !== undefined || input.hint;
+    return route.fulfill({ json: confirmed ? { restoredCount: 1, font: 'DoctorGlitch',
+      text: input.hint || reviewResult.candidates[input.choice].text } : reviewResult });
+  });
+  await ready(page);
+  await expect(page.locator('#selection-title')).toHaveText('SIGMA');
+  await expect(page.locator('#selection-detail')).toBeHidden();
+  await expect(page.locator('footer')).not.toContainText(/条曲线|可匹配原文与字体/);
+  await expect(page.getByRole('button', { name: '逆向', exact: true })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '应用字体' })).toBeDisabled();
+  await page.getByRole('button', { name: '逆向', exact: true }).click();
+  const review = page.getByRole('dialog', { name: '核对文字轮廓' });
+  await expect(review).toBeVisible();
+  await expect(review.getByRole('textbox', { name: '原文', exact: true })).toHaveValue('SIGMA');
+  expect(submissions).toEqual([{ signature: host.signature }]);
+  await review.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(review).toBeHidden();
+  expect(submissions).toHaveLength(1);
+
+  const output = path.join(__dirname, '..', 'private', 'validation', '1.3');
+  await page.locator('button:focus').evaluateAll(buttons => buttons.forEach(button => button.blur()));
+  await page.mouse.move(250, 10);
+  for (const [width, height] of [[520, 780], [380, 520], [900, 700]]) {
+    await page.setViewportSize({ width, height });
+    await expect.poll(() => page.locator('.font-row img').first().evaluate(image => image.complete && image.naturalWidth > 0)).toBe(true);
+    await page.waitForTimeout(250);
+    const dimensions = await page.evaluate(() => ({ width: document.documentElement.scrollWidth,
+      footerBottom: document.querySelector('footer').getBoundingClientRect().bottom,
+      listHeight: document.querySelector('#font-list').getBoundingClientRect().height }));
+    expect(dimensions.width).toBe(width);
+    expect(dimensions.footerBottom).toBe(height);
+    expect(dimensions.listHeight).toBeGreaterThan(200);
+    await page.screenshot({ path: path.join(output, `simulated-selection-${width}x${height}.png`) });
+  }
+
+  await page.setViewportSize({ width: 520, height: 780 });
+  reviewResult = { review: true, text: 'VECTOR OCR', signature: host.signature, reviewId: 'simulated-vector-review',
+    candidates: [{ text: 'VECTOR', font: 'DoctorGlitch' }, { text: 'Vector', font: 'DoctorGlitch' }],
+    message: '多个原文对应同形字形，请核对。' };
+  const hint = review.getByRole('textbox', { name: '原文', exact: true });
+  const candidates = review.getByRole('combobox', { name: '匹配结果', exact: true });
+  await page.getByRole('button', { name: '逆向', exact: true }).click();
+  await expect(review).toHaveAttribute('aria-describedby', 'match-reason');
+  await expect(review).toHaveAccessibleDescription(reviewResult.message);
+  await expect(candidates).toBeFocused();
+  await expect(candidates).toHaveValue('0');
+  await expect(candidates.locator('option:checked')).toHaveText('VECTOR · DoctorGlitch');
+  await expect(hint).toHaveValue('VECTOR');
+  await candidates.selectOption('1');
+  await expect(hint).toHaveValue('Vector');
+  await expect(candidates.locator('option:checked')).toHaveText('Vector · DoctorGlitch');
+  await expect(review.getByRole('button', { name: '使用所选结果', exact: true })).toBeEnabled();
+  await hint.fill('Vector edited');
+  await expect(candidates).toBeDisabled();
+  await expect(review.getByRole('button', { name: '重新匹配', exact: true })).toBeEnabled();
+  await hint.fill('Vector');
+  await expect(candidates).toBeEnabled();
+  await expect(review.getByRole('button', { name: '使用所选结果', exact: true })).toBeEnabled();
+  await review.getByRole('button', { name: '取消', exact: true }).click();
+  await expect(review).toBeHidden();
+  expect(submissions).toEqual([{ signature: host.signature }, { signature: host.signature }]);
+
+  await page.getByRole('button', { name: '逆向', exact: true }).click();
+  await expect(candidates).toHaveValue('0');
+  await expect(hint).toHaveValue('VECTOR');
+  await candidates.selectOption('1');
+  await expect(hint).toHaveValue('Vector');
+  await review.getByRole('button', { name: '使用所选结果', exact: true }).click();
+  await expect(review).toBeHidden();
+  await expect.poll(() => submissions.length).toBe(4);
+  expect(submissions[3]).toEqual({ signature: host.signature, choice: 1, reviewId: 'simulated-vector-review' });
+
+  await expect(page.getByRole('button', { name: '逆向', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: '逆向', exact: true }).click();
+  await expect(hint).toHaveValue('VECTOR');
+  await hint.fill('Vector custom');
+  await expect(candidates).toBeDisabled();
+  await review.getByRole('button', { name: '重新匹配', exact: true }).click();
+  await expect(review).toBeHidden();
+  await expect.poll(() => submissions.length).toBe(6);
+  expect(submissions[5]).toEqual({ signature: host.signature, hint: 'Vector custom' });
+});
+
+test('restores the compact toolbar and separate cards while keeping all four footer actions usable at every width', async ({ page, request }) => {
+  const bootstrap = await (await request.get('/api/bootstrap')).json();
+  const first = bootstrap.fonts.find(font => font.id === 'ArialMT');
+  const second = bootstrap.fonts.find(font => font.family !== first.family && !font.variable && font.duplicateCount === 1);
+  expect(first).toBeTruthy();
+  expect(second).toBeTruthy();
+  const fonts = [first, second];
+  const state = { favorites: [], recent: [], groups: [] };
+  const settings = { ...bootstrap.settings, language: 'all', kind: 'all', sort: 'name', size: 24, customTexts: {}, previewCollapsed: false };
+  const textHost = { connected: true, status: 'connected', count: 1, editable: true, font: first.id,
+    signature: 'layout-text-selection', selectionName: '布局回归文字', canOutline: true, canRestore: false,
+    affinityIDs: fonts.map(font => font.id) };
+  const curveHost = { ...textHost, count: 0, editable: false, font: '', signature: 'layout-curve-selection',
+    selectionName: '布局回归轮廓', canOutline: false, canRestore: true, restoreMode: 'match', restoreCount: 5 };
+  let host = textHost;
+  const applied = [], outlined = [], restored = [];
+  await page.route('**/api/bootstrap', route => route.fulfill({ json: { ...bootstrap, state, settings, fonts, host, affinityIDs: textHost.affinityIDs } }));
+  await page.route('**/api/host', route => route.fulfill({ json: host }));
+  await page.route('**/api/state', route => route.fulfill({ json: { state, settings } }));
+  await page.route('**/api/apply', route => {
+    applied.push(route.request().postDataJSON());
+    return route.fulfill({ json: {} });
+  });
+  await page.route('**/api/outline', route => {
+    outlined.push(route.request().postDataJSON());
+    host = curveHost;
+    return route.fulfill({ json: { outlineCount: 1 } });
+  });
+  await page.route('**/api/restore-text', route => {
+    restored.push(route.request().postDataJSON());
+    return route.fulfill({ json: { review: true, signature: host.signature, text: 'VECTOR', reviewId: 'layout-review',
+      candidates: [], message: '请核对原文后继续。' } });
+  });
+
+  const close = page.locator('#close');
+  const outline = page.locator('#outline-text');
+  const restore = page.locator('#restore-text');
+  const apply = page.locator('#apply');
+  for (const [index, [width, height]] of [[380, 520], [520, 780], [900, 700]].entries()) {
+    await page.setViewportSize({ width, height });
+    host = { ...textHost, connected: false, status: 'host-not-running', statusText: 'Affinity 未运行',
+      font: '', count: 0, editable: false, canOutline: false, signature: 'layout-disconnected' };
+    await ready(page);
+    for (const button of [close, outline, restore, apply]) await expect(button).toBeVisible();
+    await expect(close).toBeEnabled();
+    for (const button of [outline, restore, apply]) await expect(button).toBeDisabled();
+
+    host = { ...textHost, font: '', count: 0, editable: false, canOutline: false, signature: 'layout-empty-selection' };
+    await ready(page);
+    await expect(close).toBeEnabled();
+    for (const button of [outline, restore, apply]) await expect(button).toBeDisabled();
+
+    host = textHost;
+    await ready(page);
+    await previewReady(rows(page).first());
+    await previewReady(rows(page).nth(1));
+    await rows(page).evaluateAll(async elements => {
+      await Promise.all(elements.slice(0, 2).map(element => element.querySelector('img').decode()));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
+    const geometry = await page.evaluate(() => {
+      const rect = element => {
+        const r = element.getBoundingClientRect();
+        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height, cy: r.top + r.height / 2 };
+      };
+      const toolbar = ['#search', '#kind', '#sort'].map(selector => rect(document.querySelector(selector)));
+      const cards = [...document.querySelectorAll('.font-row')].slice(0, 2).map(element => {
+        const style = getComputedStyle(element);
+        return { ...rect(element), background: style.backgroundColor,
+          radii: [style.borderTopLeftRadius, style.borderTopRightRadius, style.borderBottomLeftRadius, style.borderBottomRightRadius].map(parseFloat) };
+      });
+      const actions = [...document.querySelectorAll('.footer-actions button')].map(button => {
+        const style = getComputedStyle(button);
+        const range = document.createRange(); range.selectNodeContents(button);
+        return { id: button.id, ...rect(button), textWidth: range.getBoundingClientRect().width,
+          availableTextWidth: button.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+          clipped: button.scrollWidth > button.clientWidth };
+      });
+      return { toolbar, cards, actions, actionRow: rect(document.querySelector('.footer-actions')),
+        selectionStrip: rect(document.querySelector('.selection-strip')), bodyWidth: document.documentElement.scrollWidth, footer: rect(document.querySelector('footer')) };
+    });
+    expect(geometry.bodyWidth).toBe(width);
+    expect(geometry.footer.bottom).toBeLessThanOrEqual(height);
+    if (width >= 720) {
+      expect(Math.abs(geometry.selectionStrip.cy - geometry.actionRow.cy)).toBeLessThanOrEqual(1);
+      expect(geometry.selectionStrip.right).toBeLessThanOrEqual(geometry.actionRow.left);
+    } else {
+      expect(geometry.selectionStrip.bottom).toBeLessThanOrEqual(geometry.actionRow.top);
+    }
+    for (const control of geometry.toolbar) {
+      expect(Math.abs(control.cy - geometry.toolbar[0].cy)).toBeLessThanOrEqual(1);
+      expect(control.left).toBeGreaterThanOrEqual(0);
+      expect(control.right).toBeLessThanOrEqual(width);
+    }
+    expect(geometry.toolbar[0].right).toBeLessThanOrEqual(geometry.toolbar[1].left);
+    expect(geometry.toolbar[1].right).toBeLessThanOrEqual(geometry.toolbar[2].left);
+    expect(geometry.cards[1].top - geometry.cards[0].bottom).toBeGreaterThanOrEqual(4);
+    for (const card of geometry.cards) {
+      expect(Math.min(...card.radii)).toBeGreaterThanOrEqual(4);
+      expect(card.background).not.toBe('rgba(0, 0, 0, 0)');
+      expect(card.left).toBeGreaterThanOrEqual(0);
+      expect(card.right).toBeLessThanOrEqual(width);
+    }
+    expect(geometry.actions.map(button => button.id)).toEqual(['close', 'outline-text', 'restore-text', 'apply']);
+    const [closeBox, outlineBox, restoreBox, applyBox] = geometry.actions;
+    expect(Math.abs(closeBox.left - geometry.actionRow.left)).toBeLessThanOrEqual(1);
+    expect(Math.abs(applyBox.right - geometry.actionRow.right)).toBeLessThanOrEqual(1);
+    expect(Math.abs(outlineBox.width - restoreBox.width)).toBeLessThanOrEqual(1);
+    expect(Math.abs(restoreBox.left - outlineBox.right)).toBeLessThanOrEqual(1);
+    const leftGap = outlineBox.left - closeBox.right, rightGap = applyBox.left - restoreBox.right;
+    expect(leftGap).toBeGreaterThanOrEqual(4);
+    expect(rightGap).toBeGreaterThanOrEqual(4);
+    expect(Math.abs(leftGap - rightGap)).toBeLessThanOrEqual(1);
+    for (const button of geometry.actions) {
+      expect(Math.abs(button.height - closeBox.height)).toBeLessThanOrEqual(1);
+      expect(Math.abs(button.cy - closeBox.cy)).toBeLessThanOrEqual(1);
+      expect(button.height).toBeGreaterThanOrEqual(28);
+      expect(button.left).toBeGreaterThanOrEqual(0);
+      expect(button.right).toBeLessThanOrEqual(width);
+      expect(button.clipped).toBe(false);
+      expect(button.textWidth).toBeLessThanOrEqual(button.availableTextWidth + 1);
+    }
+
+    await expect(apply).toBeEnabled();
+    await expect(apply).toHaveClass(/primary/);
+    await expect(outline).toBeEnabled();
+    await expect(restore).toBeDisabled();
+    await close.focus();
+    await page.keyboard.press('Tab');
+    await expect(outline).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(apply).toBeFocused();
+    await apply.click();
+    await expect.poll(() => applied.length).toBe(index + 1);
+    expect(applied[index]).toEqual({ font: first.id, signature: textHost.signature });
+    await expect(outline).toBeEnabled();
+    await outline.click();
+    await expect(restore).toBeEnabled();
+    expect(outlined[index]).toEqual({ signature: textHost.signature });
+    await expect(restore).toHaveClass(/primary/);
+    await expect(apply).not.toHaveClass(/primary/);
+    await expect(apply).toBeDisabled();
+    await expect(outline).toBeDisabled();
+    await close.focus();
+    await page.keyboard.press('Tab');
+    await expect(restore).toBeFocused();
+    await restore.click();
+    const review = page.getByRole('dialog', { name: '核对文字轮廓' });
+    await expect(review).toBeVisible();
+    expect(restored[index]).toEqual({ signature: curveHost.signature });
+    await review.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(review).toBeHidden();
+    expect(restored).toHaveLength(index + 1);
+  }
 });

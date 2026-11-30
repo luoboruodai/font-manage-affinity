@@ -1,6 +1,7 @@
 import AppKit
 import CoreText
 import Foundation
+import Vision
 
 private let languageOrder = ["latin", "zh-Hans", "zh-Hant", "ja", "ko", "numbers", "symbols"]
 
@@ -324,7 +325,495 @@ private func layout(_ paragraphs: [Paragraph], font: CTFont, width: CGFloat) -> 
     }
 }
 
+// Outline recognition deliberately accepts a proposal only after comparing its
+// real CoreText outlines. OCR and layer names are candidate sources, not evidence.
+private struct OutlineSignature {
+    let path: CGPath
+    let bounds: CGRect
+    let pixels: [UInt8]
+
+    init?(_ path: CGPath, resolution: Int = 128) {
+        let bounds = path.boundingBoxOfPath
+        guard !bounds.isNull, bounds.width > 0.00001, bounds.height > 0.00001 else { return nil }
+        self.path = path
+        self.bounds = bounds
+        var data = [UInt8](repeating: 0, count: resolution * resolution)
+        let rendered = data.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(data: bytes.baseAddress, width: resolution, height: resolution,
+                                          bitsPerComponent: 8, bytesPerRow: resolution,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return false }
+            context.setFillColor(gray: 1, alpha: 1)
+            let extent = CGFloat(resolution - 4)
+            context.translateBy(x: 2, y: 2)
+            context.scaleBy(x: extent / bounds.width, y: extent / bounds.height)
+            context.translateBy(x: -bounds.minX, y: -bounds.minY)
+            context.addPath(path)
+            context.fillPath(using: .evenOdd)
+            return true
+        }
+        guard rendered else { return nil }
+        pixels = data
+    }
+
+    func distance(_ other: OutlineSignature) -> Double {
+        let aspect = abs(log(Double((bounds.width / bounds.height) / (other.bounds.width / other.bounds.height))))
+        guard aspect < 0.025, pixels.count == other.pixels.count else { return 1 }
+        var difference = 0.0, union = 0.0
+        for index in pixels.indices {
+            difference += Double(abs(Int(pixels[index]) - Int(other.pixels[index])))
+            union += Double(max(pixels[index], other.pixels[index]))
+        }
+        return difference / max(1, union) + aspect
+    }
+}
+
+private struct OutlineCandidate {
+    let text: String
+    let font: String
+    let path: CGPath
+    let parts: [CGPath]
+    let score: Double
+    let size: Double
+    let baseline: Double
+    let mode: String
+}
+
+private final class OutlineRecognizer {
+    private func point(_ value: Any?) -> CGPoint? {
+        guard let numbers = value as? [NSNumber], numbers.count == 2,
+              numbers.allSatisfy({ $0.doubleValue.isFinite && abs($0.doubleValue) < 1e9 }) else { return nil }
+        return CGPoint(x: numbers[0].doubleValue, y: numbers[1].doubleValue)
+    }
+
+    private func parse(_ shapes: [[String: Any]]) -> CGPath? {
+        guard !shapes.isEmpty, shapes.count <= 256 else { return nil }
+        let path = CGMutablePath()
+        var segmentCount = 0
+        for shape in shapes {
+            guard let curves = shape["curves"] as? [[String: Any]], !curves.isEmpty else { return nil }
+            for curve in curves {
+                guard curve["closed"] as? Bool != false,
+                      let start = point(curve["start"]),
+                      let segments = curve["segments"] as? [[NSNumber]], !segments.isEmpty else { return nil }
+                path.move(to: start)
+                for segment in segments {
+                    segmentCount += 1
+                    guard segmentCount <= 100_000,
+                          segment.allSatisfy({ $0.doubleValue.isFinite && abs($0.doubleValue) < 1e9 }) else { return nil }
+                    let p = segment.map { CGFloat($0.doubleValue) }
+                    if p.count == 2 { path.addLine(to: CGPoint(x: p[0], y: p[1])) }
+                    else if p.count == 6 {
+                        path.addCurve(to: CGPoint(x: p[4], y: p[5]),
+                                      control1: CGPoint(x: p[0], y: p[1]), control2: CGPoint(x: p[2], y: p[3]))
+                    } else { return nil }
+                }
+                path.closeSubpath()
+            }
+        }
+        return path
+    }
+
+    // Merge contours whose x ranges overlap: counters and detached dots belong
+    // to their glyph. Whole-line matching remains available for connected type.
+    private func parts(_ path: CGPath) -> [CGPath] {
+        var contours: [CGPath] = []
+        var current = CGMutablePath()
+        var hasCurrent = false
+        path.applyWithBlock { pointer in
+            let element = pointer.pointee
+            switch element.type {
+            case .moveToPoint:
+                if hasCurrent { contours.append(current); current = CGMutablePath() }
+                current.move(to: element.points[0]); hasCurrent = true
+            case .addLineToPoint: current.addLine(to: element.points[0])
+            case .addQuadCurveToPoint: current.addQuadCurve(to: element.points[1], control: element.points[0])
+            case .addCurveToPoint: current.addCurve(to: element.points[2], control1: element.points[0], control2: element.points[1])
+            case .closeSubpath: current.closeSubpath()
+            @unknown default: break
+            }
+        }
+        if hasCurrent { contours.append(current) }
+        contours.sort { $0.boundingBoxOfPath.minX < $1.boundingBoxOfPath.minX }
+        var groups: [CGMutablePath] = []
+        for contour in contours {
+            let box = contour.boundingBoxOfPath
+            guard box.width > 0, box.height > 0 else { continue }
+            if let last = groups.last, box.minX < last.boundingBoxOfPath.maxX - 0.00001 {
+                last.addPath(contour)
+            } else {
+                let group = CGMutablePath(); group.addPath(contour); groups.append(group)
+            }
+        }
+        return groups
+    }
+
+    private func textPath(_ text: String, font: CTFont, id: String, kerning: Bool = true) -> CGPath? {
+        let attributed = NSMutableAttributedString(attributedString: lineText(text, font: font))
+        if !kerning {
+            attributed.addAttribute(NSAttributedString.Key(kCTKernAttributeName as String), value: 0,
+                                    range: NSRange(location: 0, length: attributed.length))
+        }
+        let line = CTLineCreateWithAttributedString(attributed)
+        let path = CGMutablePath()
+        for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            guard let value = attributes[kCTFontAttributeName] else { return nil }
+            let actual = value as! CTFont
+            guard CTFontCopyPostScriptName(actual) as String == id, origin(actual) == origin(font) else { return nil }
+            let count = CTRunGetGlyphCount(run)
+            var glyphs = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            CTRunGetGlyphs(run, CFRange(), &glyphs)
+            CTRunGetPositions(run, CFRange(), &positions)
+            for index in glyphs.indices {
+                guard glyphs[index] != 0 else { return nil }
+                guard let glyph = CTFontCreatePathForGlyph(actual, glyphs[index], nil) else {
+                    // A space has an advance but no ink.
+                    continue
+                }
+                var transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1,
+                                                  tx: positions[index].x, ty: -positions[index].y)
+                if let shifted = glyph.copy(using: &transform) { path.addPath(shifted) }
+            }
+        }
+        return path.isEmpty ? nil : path
+    }
+
+    // Some Affinity artistic-text stories place isolated Arabic letters in storage order.
+    private func isolatedArabicPath(_ text: String, font: CTFont, id: String) -> CGPath? {
+        let path = CGMutablePath()
+        var x: CGFloat = 0
+        for character in text {
+            let value = String(character)
+            if !character.isWhitespace {
+                guard let glyph = textPath(value, font: font, id: id) else { return nil }
+                path.addPath(glyph, transform: CGAffineTransform(translationX: x, y: 0))
+            }
+            let line = CTLineCreateWithAttributedString(lineText(value, font: font))
+            x += CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        }
+        return path.isEmpty ? nil : path
+    }
+
+    private func compare(_ input: OutlineSignature, inputParts: [OutlineSignature],
+                         path: CGPath, parts: [CGPath], resolution: Int = 128) -> (Double, Double, Double, String)? {
+        guard let full = OutlineSignature(path, resolution: resolution) else { return nil }
+        var score = input.distance(full)
+        var scale = Double(input.bounds.height / full.bounds.height)
+        var baseline = Double(input.bounds.minY) - Double(full.bounds.minY) * scale
+        var mode = "line"
+        if inputParts.count > 1, inputParts.count == parts.count {
+            let proposed = parts.compactMap { OutlineSignature($0, resolution: resolution) }
+            if proposed.count == parts.count {
+                let scales = zip(inputParts, proposed).map { Double($0.bounds.height / $1.bounds.height) }
+                let average = scales.reduce(0, +) / Double(scales.count)
+                let baselines = zip(inputParts, proposed).map { Double($0.bounds.minY) - Double($1.bounds.minY) * average }
+                let base = baselines.reduce(0, +) / Double(baselines.count)
+                let scaleError = scales.map { abs($0 / average - 1) }.max() ?? 0
+                let baseError = baselines.map { abs($0 - base) / max(1e-9, average * 100) }.max() ?? 0
+                let distances = zip(inputParts, proposed).map { $0.distance($1) }
+                // Every glyph must verify; whole-line area cannot conceal one
+                // incorrect character, size or baseline in a long word.
+                let partScore = (distances.max() ?? 1) + scaleError + baseError
+                if score <= 0.025 {
+                    score = max(score, partScore)
+                } else if scaleError < 0.015, baseError < 0.01, partScore < score {
+                    score = partScore; scale = average; baseline = base; mode = "glyphs"
+                }
+            }
+        }
+        if inputParts.count != parts.count { score = max(score, 0.03) }
+        return (score, scale * 100, baseline, mode)
+    }
+
+    // Align the surviving OCR letters to the outline before testing omitted glyphs.
+    private func recoverOmissions(_ text: String, input: [OutlineSignature], font: CTFont, id: String) -> [String] {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        let characters = Array(text)
+        let missing = input.count - characters.count
+        guard (1...2).contains(missing), input.count <= 32, !characters.isEmpty,
+              characters.allSatisfy({ alphabet.contains($0) }) else { return [] }
+        var signatures: [Character: OutlineSignature] = [:]
+        func signature(_ character: Character) -> OutlineSignature? {
+            if let value = signatures[character] { return value }
+            guard let path = textPath(String(character), font: font, id: id), let value = OutlineSignature(path) else { return nil }
+            signatures[character] = value
+            return value
+        }
+        var best: (Double, [Int])?
+        func align(_ characterIndex: Int, _ start: Int, _ indices: [Int], _ total: Double) {
+            if characterIndex == characters.count {
+                if best == nil || total < best!.0 { best = (total, indices) }
+                return
+            }
+            guard let proposed = signature(characters[characterIndex]) else { return }
+            let last = input.count - (characters.count - characterIndex)
+            guard start <= last else { return }
+            for index in start...last {
+                let score = input[index].distance(proposed)
+                guard score < 0.065, best == nil || total + score < best!.0 else { continue }
+                align(characterIndex + 1, index + 1, indices + [index], total + score)
+            }
+        }
+        align(0, 0, [], 0)
+        guard let alignment = best else { return [] }
+        let scales = zip(characters, alignment.1).compactMap { character, index -> Double? in
+            guard let glyph = signature(character) else { return nil }
+            return Double(input[index].bounds.height / glyph.bounds.height)
+        }
+        let scale = scales.reduce(0, +) / Double(scales.count)
+        let baselines = zip(characters, alignment.1).compactMap { character, index -> Double? in
+            guard let glyph = signature(character) else { return nil }
+            return Double(input[index].bounds.minY) - Double(glyph.bounds.minY) * scale
+        }
+        let baseline = baselines.reduce(0, +) / Double(baselines.count)
+        guard scales.allSatisfy({ abs($0 / scale - 1) < 0.015 }),
+              baselines.allSatisfy({ abs($0 - baseline) < scale }) else { return [] }
+        var options = [[Character]](repeating: [], count: input.count)
+        for (character, index) in zip(characters, alignment.1) { options[index] = [character] }
+        for index in input.indices where options[index].isEmpty {
+            var found: [(Character, Double)] = []
+            for character in alphabet {
+                guard let glyph = signature(character) else { continue }
+                let heightError = abs(Double(input[index].bounds.height / glyph.bounds.height) / scale - 1)
+                let baseError = abs(Double(input[index].bounds.minY) - Double(glyph.bounds.minY) * scale - baseline) / (scale * 100)
+                guard heightError < 0.015, baseError < 0.01 else { continue }
+                let score = input[index].distance(glyph) + heightError + baseError
+                if score < 0.04 { found.append((character, score)) }
+            }
+            found.sort { $0.1 < $1.1 }
+            options[index] = found.prefix(4).map(\.0)
+            if options[index].isEmpty { return [] }
+        }
+        return options.reduce([""]) { strings, characters in
+            strings.flatMap { prefix in characters.map { prefix + String($0) } }
+        }
+    }
+
+    private func correctedWord(_ text: String, glyphs: [OutlineSignature], font: CTFont, id: String) -> [String] {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        let characters = Array(text)
+        let ink = characters.indices.filter { !characters[$0].isWhitespace }
+        guard ink.count == glyphs.count, (4...24).contains(ink.count),
+              ink.allSatisfy({ alphabet.contains(characters[$0]) }) else { return [] }
+        var variants = characters.map { [$0] }
+        var missing: [Int] = []
+        let threshold = 0.012
+        func matches(_ character: Character, at index: Int) -> Bool {
+            guard let path = textPath(String(character), font: font, id: id) else { return false }
+            let box = path.boundingBoxOfPath, target = glyphs[index].bounds
+            guard box.width > 0, box.height > 0,
+                  abs(log(Double((box.width / box.height) / (target.width / target.height)))) < threshold,
+                  let signature = OutlineSignature(path) else { return false }
+            return glyphs[index].distance(signature) <= threshold
+        }
+        for i in ink.indices where !matches(characters[ink[i]], at: i) {
+            missing.append(i)
+            if missing.count > 2 { return [] }
+        }
+        guard !missing.isEmpty else { return [] }
+        var combinations = 1
+        for i in missing {
+            variants[ink[i]] = alphabet.filter { matches($0, at: i) }
+            combinations *= variants[ink[i]].count
+            if combinations == 0 || combinations > 16 { return [] }
+        }
+        return variants.reduce([""]) { prefixes, choices in prefixes.flatMap { prefix in choices.map { prefix + String($0) } } }
+    }
+
+    private func proposals(_ path: CGPath) -> [String] {
+        let bounds = path.boundingBoxOfPath
+        let scale = min(1600 / bounds.width, 220 / bounds.height)
+        let width = Int(ceil(bounds.width * scale)) + 40
+        let height = Int(ceil(bounds.height * scale)) + 40
+        guard width > 0, height > 0,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+        context.setFillColor(gray: 1, alpha: 1); context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(gray: 0, alpha: 1)
+        context.translateBy(x: 20, y: CGFloat(height) - 20)
+        context.scaleBy(x: scale, y: -scale)
+        context.translateBy(x: -bounds.minX, y: -bounds.minY)
+        context.addPath(path); context.fillPath(using: .evenOdd)
+        guard let image = context.makeImage() else { return [] }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = false
+        if #available(macOS 13, *), let supported = try? request.supportedRecognitionLanguages() {
+            request.recognitionLanguages = ["en-US", "zh-Hans", "zh-Hant", "ja-JP", "ko-KR", "ar-SA"]
+                .filter(supported.contains)
+            request.automaticallyDetectsLanguage = true
+        }
+        do { try VNImageRequestHandler(cgImage: image).perform([request]) }
+        catch { return [] }
+        guard let observations = request.results, let first = observations.first else { return [] }
+        if observations.count == 1 { return first.topCandidates(3).map(\.string) }
+        let words = observations.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+        let boxes = words.map(\.boundingBox)
+        guard let top = boxes.map(\.maxY).min(), let bottom = boxes.map(\.minY).max(),
+              let height = boxes.map(\.height).min(), top - bottom >= height * 0.55,
+              zip(boxes, boxes.dropFirst()).allSatisfy({ $0.maxX <= $1.minX + 0.02 }) else { return [] }
+        let pieces = words.compactMap { $0.topCandidates(1).first?.string }
+        guard pieces.count == words.count else { return [] }
+        return [pieces.joined(separator: " "), pieces.joined()]
+    }
+
+    func recognize(_ request: [String: Any]) -> [String: Any] {
+        let payload = request["payload"] as? [String: Any] ?? request
+        func failure(_ reason: String, _ message: String) -> [String: Any] {
+            ["recognized": false, "reason": reason, "message": message, "candidates": []]
+        }
+        guard let shapes = payload["shapes"] as? [[String: Any]], let path = parse(shapes),
+              let input = OutlineSignature(path) else {
+            return failure("invalid-outline", "需要闭合的非空轮廓，线段为 2 个数，三次曲线为 6 个数。")
+        }
+        let hint = (payload["hint"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard hint.count <= 128, !hint.contains(where: \.isNewline) else {
+            return failure("unsupported-layout", "一次仅识别一行、最多 128 个字符。")
+        }
+        let available = Set(CTFontManagerCopyAvailablePostScriptNames() as! [String])
+        let requested = payload["fonts"] as? [String]
+        let ids = requested.map { Array(Set($0)).sorted() } ?? available.sorted()
+        guard !ids.isEmpty, ids.count <= 20_000 else { return failure("no-fonts", "没有可供匹配的本机字体。") }
+        guard ids.contains(where: available.contains) else {
+            var result = failure("font-unavailable", "指定的 PostScript 字款在本机不可用，不能用替代字体证明原轮廓。")
+            result["unavailableFonts"] = ids
+            return result
+        }
+        var texts = hint.isEmpty ? proposals(path) : [hint]
+        texts = Array(NSOrderedSet(array: texts).array as? [String] ?? [])
+        guard !texts.isEmpty else {
+            var result = failure("no-text-proposal", "本机 OCR 未得到单行候选；可提供文字提示后验证轮廓。")
+            result["proposedTexts"] = texts
+            result["proposalSource"] = hint.isEmpty ? "vision" : "hint"
+            return result
+        }
+        let inputParts = parts(path).compactMap { OutlineSignature($0) }
+        let leafGlyphs = shapes.compactMap { parse([$0]).flatMap { OutlineSignature($0) } }
+            .sorted { $0.bounds.minX < $1.bounds.minX }
+        let omissionGlyphs = leafGlyphs.count > inputParts.count ? leafGlyphs : inputParts
+        var candidates: [OutlineCandidate] = []
+        for id in ids where available.contains(id) {
+            let font = CTFontCreateWithName(id as CFString, 100, nil)
+            guard CTFontCopyPostScriptName(font) as String == id else { continue }
+            let recovered = hint.isEmpty ? texts.flatMap { recoverOmissions($0, input: omissionGlyphs, font: font, id: id) } : []
+            for text in Array(Set(texts + recovered)).sorted() {
+                guard let proposedPath = textPath(text, font: font, id: id) else { continue }
+                func candidate(_ path: CGPath?, text: String) -> OutlineCandidate? {
+                    guard let path else { return nil }
+                    let components = parts(path)
+                    guard let match = compare(input, inputParts: inputParts, path: path, parts: components),
+                          match.0 < 0.12 else { return nil }
+                    return OutlineCandidate(text: text, font: id, path: path, parts: components,
+                                            score: match.0, size: match.1, baseline: match.2, mode: match.3)
+                }
+                var best = candidate(proposedPath, text: text)
+                if let shaped = best, shaped.score > 0.012 || shaped.mode != "line",
+                   let unkerned = candidate(textPath(text, font: font, id: id, kerning: false), text: text),
+                   unkerned.mode == "line", unkerned.score < shaped.score || (shaped.mode != "line" && unkerned.score <= 0.012) {
+                    best = unkerned
+                }
+                let arabic = text.unicodeScalars.contains { (0x0620...0x064A).contains($0.value) }
+                    && text.unicodeScalars.allSatisfy { (0x0600...0x06FF).contains($0.value) || $0 == " " }
+                if arabic {
+                    if let isolated = candidate(isolatedArabicPath(text, font: font, id: id), text: text),
+                       isolated.score < (best?.score ?? 1) { best = isolated }
+                    let reversed = String(text.reversed())
+                    if hint.isEmpty, reversed != text,
+                       let visualOrder = candidate(isolatedArabicPath(reversed, font: font, id: id), text: reversed) {
+                        candidates.append(visualOrder)
+                    }
+                }
+                if let best { candidates.append(best) }
+            }
+        }
+        if hint.isEmpty, !candidates.contains(where: { $0.mode == "line" && $0.score <= 0.012 }),
+           (4...24).contains(shapes.count) {
+            let words = texts.filter { word in
+                word.filter { !$0.isWhitespace }.count == shapes.count
+                    && word.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == " ") }
+            }
+            if !words.isEmpty {
+                for id in ids where available.contains(id) {
+                    let font = CTFontCreateWithName(id as CFString, 100, nil)
+                    guard CTFontCopyPostScriptName(font) as String == id else { continue }
+                    for text in Set(words.flatMap { correctedWord($0, glyphs: leafGlyphs, font: font, id: id) }) {
+                        guard let path = textPath(text, font: font, id: id) else { continue }
+                        let components = parts(path)
+                        guard let match = compare(input, inputParts: inputParts, path: path, parts: components),
+                              match.3 == "line", match.0 <= 0.025 else { continue }
+                        candidates.append(OutlineCandidate(text: text, font: id, path: path, parts: components,
+                                                           score: match.0, size: match.1, baseline: match.2, mode: match.3))
+                    }
+                }
+            }
+        }
+        func ranked(_ a: OutlineCandidate, _ b: OutlineCandidate) -> Bool {
+            let fullA = a.mode == "line" && a.score <= 0.012, fullB = b.mode == "line" && b.score <= 0.012
+            if fullA != fullB { return fullA }
+            if a.score != b.score { return a.score < b.score }
+            return a.font == b.font ? a.text < b.text : a.font < b.font
+        }
+        candidates.sort(by: ranked)
+        let fineInput = OutlineSignature(path, resolution: 384)!
+        let fineParts = parts(path).compactMap { OutlineSignature($0, resolution: 384) }
+        var refined = candidates.prefix(80).compactMap { item -> OutlineCandidate? in
+            guard let match = compare(fineInput, inputParts: fineParts, path: item.path, parts: item.parts, resolution: 384) else { return nil }
+            return OutlineCandidate(text: item.text, font: item.font, path: item.path, parts: item.parts,
+                                    score: match.0, size: match.1, baseline: match.2, mode: match.3)
+        }.sorted(by: ranked)
+        guard let best = refined.first else {
+            var result = failure("outline-mismatch", "候选文字与本机字体轮廓不匹配。")
+            result["proposedTexts"] = texts
+            result["proposalSource"] = hint.isEmpty ? "vision" : "hint"
+            return result
+        }
+        if hint.isEmpty && best.mode == "line" && best.score <= 0.012 && best.text.contains(where: { $0.isASCII && $0.isLetter }) {
+            let font = CTFontCreateWithName(best.font as CFString, 100, nil)
+            let spellings = [best.text.uppercased(), best.text.lowercased(), best.text.capitalized]
+            for spelling in NSOrderedSet(array: spellings).array as? [String] ?? [] where spelling != best.text {
+                guard !refined.contains(where: { $0.font == best.font && $0.text == spelling }),
+                      let path = textPath(spelling, font: font, id: best.font) else { continue }
+                let components = parts(path)
+                guard let match = compare(fineInput, inputParts: fineParts, path: path, parts: components, resolution: 384),
+                      match.3 == "line", match.0 <= 0.012 else { continue }
+                refined.insert(OutlineCandidate(text: spelling, font: best.font, path: path, parts: components,
+                                                score: match.0, size: match.1, baseline: match.2, mode: match.3), at: 1)
+            }
+        }
+        let verified = best.score <= 0.012
+        let alternatives = refined.dropFirst().filter { ($0.text != best.text || $0.font != best.font)
+            && $0.mode == best.mode && $0.score <= best.score + 0.015 }
+        let ambiguous = verified && !alternatives.isEmpty
+        let textAmbiguous = verified && alternatives.contains { $0.text != best.text }
+        let summaries: [[String: Any]] = refined.prefix(8).map {
+            ["origin": ["x": Double(input.bounds.minX) - Double($0.path.boundingBoxOfPath.minX) * $0.size / 100, "y": $0.baseline],
+             "outlineVerified": $0.score <= 0.012, "layoutVerified": $0.mode == "line", "text": $0.text, "font": $0.font, "size": $0.size, "distance": $0.score,
+             "confidence": max(0, 1 - $0.score), "verification": $0.mode]
+        }
+        let bounds = path.boundingBoxOfPath
+        let layoutVerified = best.mode == "line"
+        return ["recognized": verified && !ambiguous && layoutVerified, "text": best.text, "font": best.font,
+                "outlineVerified": verified, "layoutVerified": layoutVerified,
+                "origin": ["x": Double(input.bounds.minX) - Double(best.path.boundingBoxOfPath.minX) * best.size / 100, "y": best.baseline],
+                "size": best.size, "baseline": best.baseline, "confidence": max(0, 1 - best.score),
+                "distance": best.score, "fontAmbiguous": ambiguous && !textAmbiguous, "textAmbiguous": textAmbiguous,
+                "reason": !verified ? "outline-mismatch" : textAmbiguous ? "ambiguous-text" : ambiguous ? "ambiguous-font" : !layoutVerified ? "layout-mismatch" : "verified-outline",
+                "message": !verified ? "轮廓差异过大，未确认识别。" : textAmbiguous ? "多个文字候选的轮廓相同，需要确认原文。" : ambiguous ? "多个本机字款的轮廓过于相似，需要选择字款。" : !layoutVerified ? "字形匹配，但原字距无法以默认排版恢复。" : "已用本机字体轮廓验证。",
+                "candidates": summaries, "verification": best.mode,
+                "bounds": ["x": bounds.minX, "y": bounds.minY, "width": bounds.width, "height": bounds.height],
+                "proposalSource": hint.isEmpty ? "vision" : "hint", "proposedTexts": texts]
+    }
+}
+
 private final class FontEngine {
+    private let outlineRecognizer = OutlineRecognizer()
+
+    func recognizeOutline(_ request: [String: Any]) -> [String: Any] {
+        outlineRecognizer.recognize(request)
+    }
+
     private var faces: [String: Face] = [:]
     private var fontList: [[String: Any]]?
     private let probes: [CoverageProbe]
@@ -390,7 +879,11 @@ private final class FontEngine {
         return (supported, details)
     }
 
-    func fonts() -> [[String: Any]] {
+    func fonts(refresh: Bool = false) -> [[String: Any]] {
+        if refresh {
+            fontList = nil
+            faces.removeAll()
+        }
         if let fontList { return fontList }
         let collection = CTFontCollectionCreateFromAvailableFonts(nil)
         let descriptors = CTFontCollectionCreateMatchingFontDescriptors(collection) as? [CTFontDescriptor] ?? []
@@ -459,6 +952,27 @@ private final class FontEngine {
         return records
     }
 
+    private func alternateSpecimen(for text: String, face: Face, id: String) -> (language: String, text: String)? {
+        let charset = CTFontCopyCharacterSet(face.font) as CharacterSet
+        let letters = text.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        guard !letters.isEmpty, letters.filter({ charset.contains($0) }).count * 2 < letters.count else { return nil }
+
+        let samples = [
+            ("ar", "جمال الحروف العربية"), ("he", "אמנות האותיות"), ("zh-Hans", "春夏秋冬 山水天地"),
+            ("ja", "いろはにほへと"), ("ko", "한글의 아름다움"), ("th", "ศิลปะตัวอักษร"),
+            ("hi", "अक्षर और आकार"), ("el", "Γράμματα"), ("ru", "Искусство букв"),
+            ("latin", "FORM AND SPACE"), ("digits", "0123456789")
+        ]
+        for (language, sample) in samples {
+            guard sample.unicodeScalars.allSatisfy({ $0 == " " || charset.contains($0) }) else { continue }
+            let line = CTLineCreateWithAttributedString(lineText(sample, font: face.font))
+            var diagnostics = Diagnostics()
+            diagnostics.inspect(line, font: face.font, id: id, url: face.url, offset: 0, clusters: clusters(in: sample))
+            if diagnostics.missing.isEmpty && !diagnostics.fallbackBlocked { return (language, sample) }
+        }
+        return nil
+    }
+
     func preview(_ request: [String: Any]) -> [String: Any] {
         let width = min(1400, max(1, (request["width"] as? NSNumber)?.intValue ?? 480))
         let scale = min(3, max(1, (request["scale"] as? NSNumber)?.doubleValue ?? 2))
@@ -479,7 +993,13 @@ private final class FontEngine {
             return result
         }
 
-        let text = String(((request["text"] as? String) ?? "").prefix(500))
+        var text = String(((request["text"] as? String) ?? "").prefix(500))
+        if request["autoSample"] as? Bool == true, let specimen = alternateSpecimen(for: text, face: face, id: id) {
+            text = specimen.text
+            result["sampleText"] = text
+            result["sampleLanguage"] = specimen.language
+            result["autoSample"] = true
+        }
         let paragraphs = paragraphs(in: text)
         let padding: CGFloat = 5
         let availableWidth = max(1, CGFloat(width) - 2 * padding)
@@ -597,8 +1117,9 @@ while let line = readLine() {
         let request = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
         var reply: [String: Any]
         switch request?["op"] as? String {
-        case "fonts": reply = ["fonts": engine.fonts()]
+        case "fonts": reply = ["fonts": engine.fonts(refresh: request?["refresh"] as? Bool ?? false)]
         case "preview": reply = engine.preview(request!)
+        case "recognizeOutline": reply = engine.recognizeOutline(request!)
         default: reply = ["error": "未知的字体助手请求。"]
         }
         reply["seq"] = request?["seq"] ?? NSNull()

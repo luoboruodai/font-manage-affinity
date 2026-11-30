@@ -7,11 +7,10 @@ const readline = require('node:readline');
 
 const root = path.resolve(__dirname, '..');
 const isWindows = process.platform === 'win32';
-const windowBinary = isWindows
-  ? path.join(root, 'dist', 'win', 'font-workspace.exe')
-  : path.join(root, 'dist', 'font-workspace');
+const { nativeBinary } = require('../server/native-binary.cjs');
+const windowBinary = nativeBinary(root, 'font-workspace');
+const engineBinary = nativeBinary(root, 'font-engine');
 const dataDir = process.env.FONT_MANAGE_DATA || path.join(root, 'data');
-const engineBinary = isWindows ? path.join(root, 'dist', 'win', 'font-engine.exe') : path.join(root, 'dist', 'font-engine');
 if (!fs.existsSync(windowBinary) || !fs.existsSync(engineBinary)) {
   console.error(isWindows ? '缺少 Windows 构建产物 dist/win/，请先在 Windows 或 CI 上构建。' : '请先构建 Font Manage：node scripts/build-workspace.cjs');
   process.exit(1);
