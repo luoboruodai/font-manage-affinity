@@ -1,5 +1,3 @@
-// Font Manage Windows shell — WebView2 host mirroring native/Workspace.swift:
-// single instance, window placement persistence, close-save handshake with the page.
 using System;
 using System.Drawing;
 using System.IO;
@@ -14,8 +12,8 @@ using Microsoft.Web.WebView2.WinForms;
 internal static class Program
 {
     private const string MutexName = "FontManage.Workspace.SingleInstance";
-    private static readonly string DataDir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Font Manage");
+    private static readonly string DataDir = Environment.GetEnvironmentVariable("FONT_MANAGE_DATA") ??
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Font Manage");
     private static readonly string StateFile = Path.Combine(DataDir, "window-win.json");
     private static Mutex _mutex;
 
@@ -24,7 +22,8 @@ internal static class Program
     {
         _mutex = new Mutex(true, MutexName, out bool createdNew);
         if (!createdNew) return 0; // existing instance owns the workspace
-        if (args.Length == 0 || !Uri.TryCreate(args[0], UriKind.Absolute, out var url))
+        if (args.Length == 0 || !Uri.TryCreate(args[0], UriKind.Absolute, out var url) ||
+            url.Scheme != "http" || url.Host != "127.0.0.1" || !string.IsNullOrEmpty(url.UserInfo))
         {
             MessageBox.Show("Usage: font-workspace <workspace-url>", "Font Manage", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 2;
@@ -43,37 +42,70 @@ internal static class Program
 
         RestorePlacement(form);
 
-        form.FormClosing += async (_, _) =>
+        bool allowClose = false, closeRequested = false;
+        int exitCode = 0;
+        var closeReady = new TaskCompletionSource<bool>();
+        webView.WebMessageReceived += (_, e) =>
         {
-            SavePlacement(form);
+            if (e.TryGetWebMessageAsString() != "close-ready") return;
+            closeReady.TrySetResult(true);
+            allowClose = true;
+            form.Close();
+        };
+        form.FormClosing += async (_, e) =>
+        {
+            if (allowClose || webView.CoreWebView2 == null)
+            {
+                SavePlacement(form);
+                return;
+            }
+            e.Cancel = true;
+            if (closeRequested) return;
+            closeRequested = true;
             try
             {
-                if (webView.CoreWebView2 != null)
+                var handled = await webView.CoreWebView2.ExecuteScriptAsync(
+                    "typeof window.fontManageClose === 'function' ? (window.fontManageClose(), true) : false");
+                if (handled == "false")
                 {
-                    var done = new TaskCompletionSource<bool>();
-                    webView.WebMessageReceived += (_, e) =>
-                    {
-                        if (e.WebMessageAsJson.Contains("\"close-ready\"")) done.TrySetResult(true);
-                    };
-                    await webView.CoreWebView2.ExecuteScriptAsync("window.fontManageClose && window.fontManageClose()");
-                    await Task.WhenAny(done.Task, Task.Delay(1500));
+                    allowClose = true;
+                    form.Close();
+                    return;
                 }
+                await Task.WhenAny(closeReady.Task, Task.Delay(2000));
             }
-            catch { /* closing anyway */ }
+            catch
+            {
+                allowClose = true;
+                form.Close();
+            }
+            finally { closeRequested = false; }
         };
 
         form.Load += async (_, _) =>
         {
-            var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(DataDir, "webview2"));
-            await webView.EnsureCoreWebView2Async(env);
-            await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
-                "window.chrome && window.chrome.webview && (window.webkit = { messageHandlers: { close: { postMessage: function(){ window.chrome.webview.postMessage('close-ready'); window.close(); } } } });");
-            webView.CoreWebView2.Navigate(url.ToString());
+            try
+            {
+                var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(DataDir, "webview2"));
+                await webView.EnsureCoreWebView2Async(env);
+                await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                    "window.webkit = { messageHandlers: { close: { postMessage: function(){ window.chrome.webview.postMessage('close-ready'); } } } };");
+                webView.CoreWebView2.Navigate(url.ToString());
+            }
+            catch (Exception error)
+            {
+                MessageBox.Show("Font Manage requires Microsoft Edge WebView2 Runtime.\n" +
+                    "请安装 Microsoft Edge WebView2 Runtime，然后重新打开 Font Manage。\n\n" +
+                    error.Message, "Font Manage", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                exitCode = 2;
+                allowClose = true;
+                form.Close();
+            }
         };
 
         Application.Run(form);
         _mutex.ReleaseMutex();
-        return 0;
+        return exitCode;
     }
 
     private static void RestorePlacement(Form form)

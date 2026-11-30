@@ -1,43 +1,54 @@
 @echo off
-rem Font Manage 安装器（Windows）— 双击运行：安装到 %%LOCALAPPDATA%%\Font Manage、创建桌面快捷方式并启动。
 setlocal EnableExtensions
+chcp 65001 >nul
 cd /d "%~dp0"
-set "SRC=%~dp0"
-if "%SRC:~-1%"=="\" set "SRC=%SRC:~0,-1%"
-if exist "%SRC%\dist\win\font-workspace.exe" set "SRC=%SRC%\dist\win"
-if not exist "%SRC%\font-workspace.exe" if exist "%SRC%\..\dist\win\font-workspace.exe" (
-  set "SRC=%SRC%\..\dist\win"
-  for %%I in ("%SRC%\..\..") do set "ROOT=%%~fI"
-)
-if not exist "%SRC%\font-workspace.exe" (
-  echo 未找到 font-workspace.exe。请在解压后的发布文件夹内双击运行本脚本。
-  if not "%CI%"=="true" pause
-  exit /b 1
-)
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
+if not exist "%ROOT%\dist\win\font-workspace.exe" if exist "%ROOT%\..\dist\win\font-workspace.exe" for %%I in ("%ROOT%\..") do set "ROOT=%%~fI"
+if not exist "%ROOT%\dist\win\font-workspace.exe" goto missing
+if not exist "%ROOT%\dist\win\font-engine.exe" goto missing
+if not exist "%ROOT%\server\server.cjs" goto missing
+if not exist "%ROOT%\scripts\start.cjs" goto missing
 where node >nul 2>nul
 if errorlevel 1 (
-  echo 未找到 Node.js。Font Manage 需要 Node.js（https://nodejs.org，LTS 即可），安装后重新双击本脚本。
-  if not "%CI%"=="true" pause
+  echo Node.js LTS is required. Install it from https://nodejs.org and run this installer again.
+  echo 请先从 https://nodejs.org 安装 Node.js LTS，然后重新运行安装器。
+  if /i not "%CI%"=="true" pause
   exit /b 1
 )
-if not exist "C:\Program Files\Affinity" if not exist "%LOCALAPPDATA%\Programs\Affinity" echo 提示：未检测到 Affinity。仍可继续安装，但使用前请安装 Affinity 3 并启用其本机 MCP 脚本接口。
 set "DEST=%LOCALAPPDATA%\Font Manage"
 if not exist "%DEST%" mkdir "%DEST%"
-robocopy "%SRC%" "%DEST%" /E /NFL /NDL /NJH /NJS >nul
-rem 服务器与网页资源在发布包根（zip 根或脚本上级目录），一并安装
-if not defined ROOT set "ROOT=%~dp0"
-if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-for %%D in (server web config scripts src) do if exist "%ROOT%\%%D" robocopy "%ROOT%\%%D" "%DEST%\%%D" /E /NFL /NDL /NJH /NJS >nul
-if exist "%ROOT%\package.json" copy /y "%ROOT%\package.json" "%DEST%\" >nul
+if errorlevel 1 goto failed
+robocopy "%ROOT%\dist\win" "%DEST%" /E /NFL /NDL /NJH /NJS >nul
+if errorlevel 8 goto failed
+for %%D in (server web config scripts src) do (
+  robocopy "%ROOT%\%%D" "%DEST%\%%D" /E /NFL /NDL /NJH /NJS >nul
+  if errorlevel 8 goto failed
+)
+for %%F in (package.json README.md README.zh-CN.md LICENSE) do if exist "%ROOT%\%%F" (
+  copy /y "%ROOT%\%%F" "%DEST%\" >nul
+  if errorlevel 1 goto failed
+)
 > "%DEST%\Font Manage.cmd" echo @echo off
->> "%DEST%\Font Manage.cmd" echo node "%DEST%\scripts\start.cjs"
-powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut([IO.Path]::Combine($env:USERPROFILE, 'Desktop', 'Font Manage.lnk')); $sc.TargetPath = '%DEST%\Font Manage.cmd'; $sc.WorkingDirectory = '%DEST%'; $sc.Description = 'Font Manage for Affinity'; $sc.Save()"
+>> "%DEST%\Font Manage.cmd" echo set "FONT_MANAGE_DATA=%%APPDATA%%\Font Manage"
+>> "%DEST%\Font Manage.cmd" echo node "%%~dp0scripts\start.cjs"
+powershell -NoProfile -Command "$ErrorActionPreference = 'Stop'; $desktop = [Environment]::GetFolderPath('Desktop'); $ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut([IO.Path]::Combine($desktop, 'Font Manage.lnk')); $sc.TargetPath = [IO.Path]::Combine($env:LOCALAPPDATA, 'Font Manage', 'Font Manage.cmd'); $sc.WorkingDirectory = [IO.Path]::Combine($env:LOCALAPPDATA, 'Font Manage'); $sc.Description = 'Font Manage for Affinity'; $sc.Save()"
+if errorlevel 1 goto failed
 echo.
-echo 安装完成：
-echo   目录：%DEST%
-echo   桌面快捷方式：%USERPROFILE%\Desktop\Font Manage.lnk
-echo.
-echo 首次使用：打开后会自动连接 Affinity；如连接失败，请在 Affinity 设置中启用本机 MCP 脚本接口。
+echo Installed / 安装完成
+echo %DEST%
+echo Open Affinity and enable its local MCP scripting interface.
+echo 请打开 Affinity，并启用本机 MCP 脚本接口。
 if /i not "%CI%"=="true" start "" "%DEST%\Font Manage.cmd"
-if not "%CI%"=="true" pause
+if /i not "%CI%"=="true" pause
 exit /b 0
+:missing
+echo Release files are missing. Extract the complete Windows ZIP and run this installer again.
+echo 发布文件不完整。请完整解压 Windows ZIP 后重新运行此安装器。
+if /i not "%CI%"=="true" pause
+exit /b 1
+:failed
+echo Installation failed. Close Font Manage and run the installer again.
+echo 安装失败。请关闭 Font Manage 后重新运行安装器。
+if /i not "%CI%"=="true" pause
+exit /b 1

@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { Readable } = require('node:stream');
-const { AffinityMCP, DEFAULT_URL, PROTOCOL_VERSION, toolText } = require('../server/affinity-mcp.cjs');
+const { AffinityMCP, DEFAULT_URL, DEFAULT_URLS, PROTOCOL_VERSION, toolText } = require('../server/affinity-mcp.cjs');
 
 function fakeServer(t) {
   const sockets = new Set(), calls = [];
@@ -61,8 +61,17 @@ test('client performs the required handshake and calls a tool over the session e
   assert.equal(fake.calls[3].params.name, 'execute_script');
 });
 
-test('default endpoint uses the IPv4 loopback exposed by Affinity', () => {
+test('client falls back to the next loopback endpoint when the first is unavailable', async t => {
+  const fake = await fakeServer(t);
+  const client = new AffinityMCP({ urls: ['http://127.0.0.1:1/sse', fake.url], requestTimeout: 1000 });
+  t.after(() => client.close());
+  assert.deepEqual(await client.connect(), ['execute_script']);
+  assert.equal(client.url.href, fake.url);
+});
+
+test('default endpoints try IPv4 and IPv6 loopback in order', () => {
   assert.equal(DEFAULT_URL, 'http://127.0.0.1:6767/sse');
+  assert.deepEqual(DEFAULT_URLS, ['http://127.0.0.1:6767/sse', 'http://[::1]:6767/sse']);
 });
 
 test('non-loopback endpoints are refused before any network access', () => {

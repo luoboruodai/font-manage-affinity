@@ -1,14 +1,18 @@
 'use strict';
 
 const DEFAULT_URL = 'http://127.0.0.1:6767/sse';
+const DEFAULT_URLS = [DEFAULT_URL, 'http://[::1]:6767/sse'];
 const PROTOCOL_VERSION = '2025-11-25';
 
 class AffinityMCP {
-  constructor({ url = DEFAULT_URL, requestTimeout = 15000, onClose = () => {} } = {}) {
-    this.url = new URL(url);
-    if (this.url.protocol !== 'http:' || !['localhost', '127.0.0.1', '::1', '[::1]'].includes(this.url.hostname)) {
-      throw Error('Affinity 连接仅允许本机地址');
+  constructor({ url, urls, requestTimeout = 15000, onClose = () => {} } = {}) {
+    this.urls = (url ? [url] : urls || DEFAULT_URLS).map(value => new URL(value));
+    for (const candidate of this.urls) {
+      if (candidate.protocol !== 'http:' || !['localhost', '127.0.0.1', '::1', '[::1]'].includes(candidate.hostname)) {
+        throw Error('Affinity 连接仅允许本机地址');
+      }
     }
+    this.url = this.urls[0];
     this.requestTimeout = requestTimeout;
     this.onClose = onClose;
     this.seq = 0;
@@ -22,6 +26,16 @@ class AffinityMCP {
 
   async connect() {
     this.close();
+    this.closed = false;
+    let lastError;
+    for (const url of this.urls) {
+      try { return await this.connectTo(url); } catch (error) { lastError = error; this.close(); }
+    }
+    throw lastError || Error('无法连接 Affinity');
+  }
+
+  async connectTo(url) {
+    this.url = url;
     this.closed = false;
     this.controller = new AbortController();
     let endpointResolve, endpointReject;
@@ -48,7 +62,7 @@ class AffinityMCP {
     const init = await this.request('initialize', {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: 'font-manage', version: '0.3.0' }
+      clientInfo: { name: 'font-manage', version: require('../package.json').version }
     });
     if (init.protocolVersion && init.protocolVersion !== PROTOCOL_VERSION) {
       throw Error(`不支持的 Affinity MCP 协议：${init.protocolVersion}`);
@@ -185,4 +199,4 @@ function toolText(result) {
   return (result.content || []).filter(item => item.type === 'text' || item.text).map(item => item.text || '').join('\n');
 }
 
-module.exports = { AffinityMCP, DEFAULT_URL, PROTOCOL_VERSION, toolText };
+module.exports = { AffinityMCP, DEFAULT_URL, DEFAULT_URLS, PROTOCOL_VERSION, toolText };

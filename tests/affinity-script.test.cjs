@@ -8,7 +8,7 @@ const { affinityScript } = require('../server/affinity-script.cjs');
 
 function fixture() {
   const logs = [], mutations = [];
-  const spread = { isSameNode(other) { return this === other; }, children: { all: { toArray: () => nodes } } };
+  const spread = { isSameNode(other) { return this === other; }, children: { toArray: () => nodes, all: { toArray: () => nodes } } };
   function node(key) {
     const value = {
       key, isTextNode: true, isTableTextNode: false, isEditable: true, isLocalEditable: true, isLocked: false,

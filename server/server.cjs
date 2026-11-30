@@ -7,10 +7,10 @@ const { AffinityHost } = require('./affinity-host.cjs');
 const ROOT = path.resolve(__dirname, '..'), DATA = process.env.FONT_MANAGE_DATA || path.join(ROOT, 'data');
 const HOST_ENABLED = process.env.FONT_MANAGE_DISABLE_HOST !== '1';
 const store = new Store(DATA);
-const affinity = new AffinityHost({ root: ROOT, dataDir: DATA, getSettings: () => store.settings });
-const engineBinary = process.platform === 'win32'
-  ? path.join(ROOT, 'dist', 'win', 'font-engine.exe')
-  : path.join(ROOT, 'dist', 'font-engine');
+const affinity = new AffinityHost({ root: ROOT, dataDir: DATA, getSettings: () => store.settings,
+  recognizeOutline: input => native({ op: 'recognizeOutline', ...input }) });
+const { nativeBinary } = require('./native-binary.cjs');
+const engineBinary = nativeBinary(ROOT, 'font-engine');
 const engine = spawn(engineBinary, [], { stdio: ['pipe', 'pipe', 'pipe'] });
 let seq = 0;
 const pending = new Map();
@@ -35,7 +35,23 @@ function native(op) {
     engine.stdin.write(JSON.stringify({ ...op, seq: id }) + '\n');
   });
 }
-const fontPromise = native({ op: 'fonts' }).then(result => result.fonts);
+const canRefreshFonts = process.platform === 'darwin';
+let catalogRevision = 0;
+let fontPromise = native({ op: 'fonts' }).then(result => result.fonts);
+let catalogQueue = Promise.resolve();
+function refreshCatalog() {
+  const job = catalogQueue.then(async () => {
+    const { fonts } = await native({ op: 'fonts', refresh: true });
+    fontPromise = Promise.resolve(fonts);
+    catalogRevision++;
+    cache.clear();
+    cacheBytes = 0;
+    if (HOST_ENABLED) affinity.invalidateFonts();
+    return { catalogRevision, count: fonts.length };
+  });
+  catalogQueue = job.catch(() => {});
+  return job;
+}
 const cache = new Map();
 let cacheBytes = 0, hits = 0;
 function json(res, value, status = 200) {
@@ -57,7 +73,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, { error: 'Origin refused' }, 403);
     }
     if (url.pathname === '/api/bootstrap') {
-      return json(res, { ...store.snapshot(), fonts: await fontPromise, host: affinity.snapshot(), affinityIDs: affinity.affinityIDs });
+      return json(res, { ...store.snapshot(), canRefreshFonts, catalogRevision, fonts: await fontPromise, host: affinity.snapshot(), affinityIDs: affinity.affinityIDs });
     }
     if (url.pathname === '/api/diagnostics') {
       const language = String(url.searchParams.get('language') || 'all');
@@ -67,7 +83,14 @@ const server = http.createServer(async (req, res) => {
         .filter(face => face.reason && (only === 'all' || (only === 'excluded' && !face.supported) || (only === 'partial' && face.supported && (face.ratio < 1 || face.missing?.length))));
       return json(res, { language, only, diagnostics });
     }
-    if (url.pathname === '/api/host') return json(res, affinity.snapshot());
+    if (url.pathname === '/api/fonts' && req.method === 'GET') {
+      return json(res, { catalogRevision, fonts: await fontPromise });
+    }
+    if (url.pathname === '/api/fonts/refresh' && req.method === 'POST') {
+      if (!canRefreshFonts) return json(res, { error: '此平台暂不支持运行时刷新字体' }, 400);
+      return json(res, await refreshCatalog());
+    }
+    if (url.pathname === '/api/host') return json(res, { ...affinity.snapshot(), catalogRevision });
     if (url.pathname === '/api/state' && req.method === 'POST') {
       const action = await body(req), result = store.act(action);
       if (HOST_ENABLED && action.type === 'settings' && Object.hasOwn(action.settings, 'affinityAutoLaunch')) affinity.schedule(0);
@@ -76,6 +99,12 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/apply' && req.method === 'POST') {
       const input = await body(req);
       return json(res, await affinity.apply(String(input.font || ''), String(input.signature || '')));
+    }
+    if (url.pathname === '/api/outline' && req.method === 'POST') {
+      return json(res, await affinity.outline((await body(req)).signature));
+    }
+    if (url.pathname === '/api/restore-text' && req.method === 'POST') {
+      return json(res, await affinity.restoreText(await body(req)));
     }
     if (url.pathname === '/api/reconnect' && req.method === 'POST') {
       if (HOST_ENABLED) await affinity.reconnect();
@@ -100,7 +129,7 @@ const server = http.createServer(async (req, res) => {
         text: (url.searchParams.get('text') || '').slice(0, 500),
         size: Math.max(20, Math.min(52, Number(url.searchParams.get('size')) || 32)),
         width: Math.max(160, Math.min(1400, Number(url.searchParams.get('width')) || 600)),
-        scale: 2, mode: 'fit'
+        scale: 2, mode: 'fit', autoSample: url.searchParams.get('autoSample') === 'true'
       };
       const key = JSON.stringify(query);
       let result = cache.get(key);

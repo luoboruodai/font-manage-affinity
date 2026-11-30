@@ -179,7 +179,7 @@ internal static class FontCatalog
                 try { if (!typeface.TryGetGlyphTypeface(out glyph) || glyph == null) continue; } catch { continue; }
                 var origin = glyph.FontUri?.LocalPath;
                 if (origin == null || !File.Exists(origin)) continue;
-                var id = NameTable.PostScriptName(origin) ?? Path.GetFileNameWithoutExtension(origin);
+                var id = NameTable.PostScriptName(origin, glyph) ?? Path.GetFileNameWithoutExtension(origin);
                 if (string.IsNullOrEmpty(id)) continue;
                 string style;
                 try { style = typeface.FaceNames.Values.FirstOrDefault() ?? ""; } catch { style = ""; }
@@ -217,44 +217,78 @@ internal static class FontCatalog
 
 internal static class NameTable
 {
-    // Minimal sfnt parser: returns name ID 6 (PostScript name), platform 3/1 preferred.
-    public static string PostScriptName(string path)
+    private sealed class FontNames
+    {
+        public string PostScript;
+        public HashSet<string> Family = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> Style = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public static string PostScriptName(string path, GlyphTypeface glyph)
     {
         try
         {
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var br = new BinaryReader(fs);
-            uint tag = ReadU32(br);
-            if (tag != 0x00010000 && tag != 0x4F54544F && tag != 0x74727565) return null; // 1.0, OTTO, true
-            ushort numTables = ReadU16(br);
-            br.ReadBytes(6);
-            long nameOffset = -1;
-            for (int i = 0; i < numTables; i++)
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new BinaryReader(stream);
+            var offsets = new List<uint>();
+            if (ReadU32(reader) == 0x74746366)
             {
-                uint t = ReadU32(br); ReadU32(br); uint offset = ReadU32(br); ReadU32(br);
-                if (t == 0x6E616D65) { nameOffset = offset; break; }
+                ReadU32(reader);
+                uint count = ReadU32(reader);
+                for (uint i = 0; i < count; i++) offsets.Add(ReadU32(reader));
             }
-            if (nameOffset < 0) return null;
-            fs.Position = nameOffset;
-            ReadU16(br);
-            int count = ReadU16(br), storageOffset = ReadU16(br);
-            string fallback = null;
-            for (int i = 0; i < count; i++)
-            {
-                int platform = ReadU16(br), encoding = ReadU16(br), lang = ReadU16(br), nameId = ReadU16(br), length = ReadU16(br), offset = ReadU16(br);
-                if (nameId != 6) continue;
-                long record = fs.Position;
-                fs.Position = nameOffset + storageOffset + offset;
-                var bytes = br.ReadBytes(length);
-                fs.Position = record;
-                string value = platform == 3 ? Encoding.BigEndianUnicode.GetString(bytes) : Encoding.ASCII.GetString(bytes);
-                value = value.Trim('\0', ' ');
-                if (platform == 3) return value;
-                fallback ??= value;
-            }
-            return fallback;
+            else offsets.Add(0);
+            var names = offsets.Select(offset => ReadNames(reader, offset)).Where(item => item != null).ToList();
+            if (names.Count == 1) return names[0].PostScript;
+            var family = glyph.FamilyNames.Values.Concat(glyph.Win32FamilyNames.Values).ToArray();
+            var style = glyph.FaceNames.Values.Concat(glyph.Win32FaceNames.Values).ToArray();
+            return names.Where(item => family.Any(item.Family.Contains))
+                .OrderByDescending(item => style.Any(item.Style.Contains))
+                .Select(item => item.PostScript).FirstOrDefault();
         }
         catch { return null; }
+    }
+
+    private static FontNames ReadNames(BinaryReader reader, uint fontOffset)
+    {
+        var stream = reader.BaseStream;
+        stream.Position = fontOffset;
+        uint tag = ReadU32(reader);
+        if (tag != 0x00010000 && tag != 0x4F54544F && tag != 0x74727565) return null;
+        ushort tableCount = ReadU16(reader);
+        reader.ReadBytes(6);
+        long nameOffset = -1;
+        for (int i = 0; i < tableCount; i++)
+        {
+            uint table = ReadU32(reader);
+            ReadU32(reader);
+            uint offset = ReadU32(reader);
+            ReadU32(reader);
+            if (table == 0x6E616D65) { nameOffset = offset; break; }
+        }
+        if (nameOffset < 0) return null;
+        stream.Position = nameOffset;
+        ReadU16(reader);
+        int count = ReadU16(reader), storageOffset = ReadU16(reader);
+        var names = new FontNames();
+        for (int i = 0; i < count; i++)
+        {
+            int platform = ReadU16(reader);
+            ReadU16(reader);
+            ReadU16(reader);
+            int nameId = ReadU16(reader), length = ReadU16(reader), offset = ReadU16(reader);
+            if (nameId != 1 && nameId != 2 && nameId != 6 && nameId != 16 && nameId != 17) continue;
+            long record = stream.Position;
+            stream.Position = nameOffset + storageOffset + offset;
+            byte[] bytes = reader.ReadBytes(length);
+            stream.Position = record;
+            string value = (platform == 0 || platform == 3 ? Encoding.BigEndianUnicode : Encoding.ASCII)
+                .GetString(bytes).Trim('\0', ' ');
+            if (nameId == 1 || nameId == 16) names.Family.Add(value);
+            else if (nameId == 2 || nameId == 17) names.Style.Add(value);
+            else if (platform == 3 || names.PostScript == null) names.PostScript = value;
+        }
+        return names.PostScript == null ? null : names;
     }
 
     private static ushort ReadU16(BinaryReader br) { var b = br.ReadBytes(2); return (ushort)((b[0] << 8) | b[1]); }
@@ -439,7 +473,6 @@ internal static class Preview
             }
         }
         var bitmap = new RenderTargetBitmap(pixelWidth, pixelHeight, 96 * rasterScale, 96 * rasterScale, PixelFormats.Pbgra32);
-        visual.Transform = new ScaleTransform(rasterScale, rasterScale);
         bitmap.Render(visual);
         var encoder = new PngBitmapEncoder();
         encoder.Frames.Add(BitmapFrame.Create(bitmap));
